@@ -419,6 +419,56 @@ def test_catalog_refresh_cache_and_offline_fallback(tmp_path, monkeypatch):
     assert fallback.metadata["sha256"] == fetched.metadata["sha256"]
 
 
+def test_catalog_cache_and_refresh_errors_never_persist_url_credentials(
+    tmp_path, monkeypatch,
+):
+    secret = "catalog-cache-secret"
+    catalog_url = (
+        f"https://catalog-user:{secret}@example.invalid/metadata.json"
+        f"?opaque={secret}"
+    )
+    config = replace(configured(tmp_path), catalog_url=catalog_url)
+    body = json.dumps(sample_catalog()).encode()
+    monkeypatch.setattr(catalog, "urlopen", lambda request, timeout: FakeResponse(body))
+    fetched = get_catalog(config, force_refresh=True, now=100.0)
+    metadata_path = Path(config.cache_dir) / "catalog" / "metadata.cache.json"
+    assert secret not in json.dumps(fetched.metadata)
+    assert secret not in metadata_path.read_text(encoding="utf-8")
+    assert fetched.metadata["url"] == "https://example.invalid/metadata.json?<redacted>"
+
+    monkeypatch.setattr(
+        catalog, "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError(
+                f"request to {catalog_url} failed; Authorization: Bearer {secret}"
+            )
+        ),
+    )
+    fallback = get_catalog(config, force_refresh=True, now=200.0)
+    assert secret not in str(fallback.warning)
+    assert secret not in json.dumps(fallback.metadata)
+    assert secret not in metadata_path.read_text(encoding="utf-8")
+
+
+def test_legacy_catalog_cache_metadata_is_sanitized_on_read(tmp_path, monkeypatch):
+    secret = "legacy-catalog-secret"
+    config = configured(tmp_path)
+    body = json.dumps(sample_catalog()).encode()
+    monkeypatch.setattr(catalog, "urlopen", lambda request, timeout: FakeResponse(body))
+    get_catalog(config, force_refresh=True, now=100.0)
+    metadata_path = Path(config.cache_dir) / "catalog" / "metadata.cache.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["url"] = f"https://user:{secret}@example.invalid/catalog?opaque={secret}"
+    metadata["last_refresh_error"] = (
+        f"request failed: https://user:{secret}@example.invalid/catalog?token={secret}"
+    )
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    loaded = get_catalog(config, allow_network=False, now=100.0)
+    assert secret not in json.dumps(loaded.metadata)
+    assert secret not in metadata_path.read_text(encoding="utf-8")
+
+
 def test_catalog_never_networks_when_completion_style_cached_only(tmp_path, monkeypatch):
     config = configured(tmp_path)
     body = json.dumps(sample_catalog()).encode()
