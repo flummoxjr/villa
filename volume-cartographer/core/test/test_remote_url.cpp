@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "vc/core/util/RemoteUrl.hpp"
+#include "vc/core/util/RemoteAuth.hpp"
 
 #include <string>
 
@@ -45,6 +46,19 @@ TEST_CASE("malformed s3+ without :// passes through as plain URL")
     CHECK(r.httpsUrl == "s3+region-no-slashes");
 }
 
+TEST_CASE("S3 locators reject authority injection")
+{
+    CHECK_THROWS_AS(
+        resolveRemoteUrl("s3://bucket@attacker.example/key"),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        resolveRemoteUrl("s3+us-east-1.amazonaws.com@attacker://bucket/key"),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        resolveRemoteUrl("s3+us east 1://bucket/key"),
+        std::invalid_argument);
+}
+
 TEST_CASE("https://bucket.s3.region.amazonaws.com is detected as S3")
 {
     auto r = resolveRemoteUrl("https://b.s3.us-west-2.amazonaws.com/key");
@@ -58,6 +72,48 @@ TEST_CASE("https://bucket.s3.amazonaws.com defaults to us-east-1")
     auto r = resolveRemoteUrl("https://b.s3.amazonaws.com/key");
     CHECK(r.useAwsSigv4);
     CHECK(r.awsRegion == "us-east-1");
+}
+
+TEST_CASE("S3-looking HTTPS host outside amazonaws.com is never signed")
+{
+    const std::string input =
+        "https://b.s3.us-west-2.amazonaws.com.attacker.example/key";
+    const auto r = resolveRemoteUrl(input);
+    CHECK_FALSE(r.useAwsSigv4);
+    CHECK(r.awsRegion.empty());
+    CHECK(r.httpsUrl == input);
+    CHECK(vc::canonicalRemoteObjectLocation(input) == input);
+    const std::string userinfo =
+        "https://bucket.s3.us-east-1.amazonaws.com@attacker.example/key";
+    CHECK_THROWS_AS(resolveRemoteUrl(userinfo), std::invalid_argument);
+    CHECK_THROWS_AS(
+        vc::canonicalRemoteObjectLocation(userinfo), std::invalid_argument);
+}
+
+TEST_CASE("plain HTTP S3-looking hosts are never signed")
+{
+    const std::string input =
+        "http://bucket.s3.us-east-1.amazonaws.com/key";
+    const auto resolved = resolveRemoteUrl(input);
+    CHECK_FALSE(resolved.useAwsSigv4);
+    CHECK(resolved.awsRegion.empty());
+    CHECK(resolved.httpsUrl == input);
+
+    vc::HttpAuth explicitAuth;
+    explicitAuth.access_key = "must-not-be-forwarded";
+    explicitAuth.secret_key = "must-not-be-forwarded";
+    const auto policy = vc::remoteAccessPolicy(resolved, explicitAuth);
+    CHECK(policy.auth.empty());
+}
+
+TEST_CASE("HTTP URL userinfo is rejected")
+{
+    CHECK_THROWS_AS(
+        resolveRemoteUrl("https://user:password@example.test/file"),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        resolveRemoteUrl("http://token@example.test/file"),
+        std::invalid_argument);
 }
 
 TEST_CASE("http:// with no S3 hostname passes through unchanged")
@@ -90,6 +146,16 @@ TEST_CASE("empty string passes through")
     CHECK(r.httpsUrl.empty());
 }
 
+TEST_CASE("remote URL resolution strips fragments from request endpoints")
+{
+    CHECK(resolveRemoteUrl(
+              "https://example.test/object?versionId=1#client-selector")
+              .httpsUrl ==
+          "https://example.test/object?versionId=1");
+    CHECK(resolveRemoteUrl("s3://bucket/object#client-selector").httpsUrl ==
+          "https://bucket.s3.us-east-1.amazonaws.com/object");
+}
+
 TEST_CASE("remote volume selector is parsed and canonicalized")
 {
     const auto spec = vc::parseRemoteVolumeSpec(
@@ -98,6 +164,17 @@ TEST_CASE("remote volume selector is parsed and canonicalized")
     CHECK(spec.portableLocator ==
           "https://example.test/source.zarr#vc-base-scale=2");
     CHECK(spec.baseScaleLevel == 2);
+}
+
+TEST_CASE("remote volume selector preserves query before client-only fragment")
+{
+    const auto spec = vc::parseRemoteVolumeSpec(
+        "https://example.test/source.zarr/?token=a%2Fb&order=1+2#vc-base-scale=3");
+    CHECK(spec.sourceUrl ==
+          "https://example.test/source.zarr?token=a%2Fb&order=1+2");
+    CHECK(spec.portableLocator ==
+          "https://example.test/source.zarr?token=a%2Fb&order=1+2#vc-base-scale=3");
+    CHECK(spec.sourceUrl.find('#') == std::string::npos);
 }
 
 TEST_CASE("base scale zero canonicalizes to native locator")
@@ -109,6 +186,44 @@ TEST_CASE("base scale zero canonicalizes to native locator")
     CHECK(spec.portableLocator == spec.sourceUrl);
     CHECK(spec.baseScaleLevel == 0);
     CHECK(spec.useAwsSigv4);
+}
+
+TEST_CASE("public Open Data locations are recognized in portable and HTTPS forms")
+{
+    CHECK(vc::isPublicOpenDataLocation(
+        "s3://vesuvius-challenge-open-data/PHerc/volumes/a.zarr#vc-base-scale=2"));
+    CHECK(vc::isPublicOpenDataLocation(
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc/a"));
+    CHECK_FALSE(vc::isPublicOpenDataLocation("s3://private-bucket/a.zarr"));
+    CHECK_FALSE(vc::isPublicOpenDataLocation(
+        "https://vesuvius-challenge-open-data.s3.amazonaws.com.attacker.example/a"));
+    CHECK_FALSE(vc::isPublicOpenDataLocation(
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com.attacker.example/a"));
+    CHECK_THROWS_AS(
+        vc::isPublicOpenDataLocation(
+            "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com@attacker.example/a"),
+        std::invalid_argument);
+}
+
+TEST_CASE("public Open Data access discards explicit credentials")
+{
+    vc::HttpAuth stale;
+    stale.access_key = "stale-access";
+    stale.secret_key = "stale-secret";
+    stale.region = "wrong-region";
+    const auto publicEndpoint = resolveRemoteUrl(
+        "s3://vesuvius-challenge-open-data/PHerc/a");
+    const auto publicPolicy = vc::remoteAccessPolicy(publicEndpoint, stale);
+    CHECK(publicPolicy.forceAnonymous);
+    CHECK(publicPolicy.auth.empty());
+    CHECK(publicPolicy.auth.region.empty());
+
+    const auto privateEndpoint = resolveRemoteUrl("s3+eu-west-2://private/a");
+    const auto privatePolicy = vc::remoteAccessPolicy(privateEndpoint, stale);
+    CHECK_FALSE(privatePolicy.forceAnonymous);
+    CHECK(privatePolicy.auth.access_key == "stale-access");
+    CHECK(privatePolicy.auth.secret_key == "stale-secret");
+    CHECK(privatePolicy.auth.region == "wrong-region");
 }
 
 TEST_CASE("selector parsing rejects malformed fragments")
@@ -136,13 +251,40 @@ TEST_CASE("remote object paths are joined before an unchanged query")
           "https://example.test/source.zarr/metadata.json");
 }
 
-TEST_CASE("fragment-free remote volume specs retain existing resolution")
+TEST_CASE("credential-like remote queries are detected without inspecting values")
+{
+    CHECK(vc::hasCredentialLikeRemoteQuery(
+        "https://example.test/manifest.json?X-Amz-Signature=not-logged"));
+    CHECK(vc::hasCredentialLikeRemoteQuery(
+        "https://example.test/manifest.json?x-amz-security-token=not-logged"));
+    CHECK(vc::hasCredentialLikeRemoteQuery(
+        "https://example.test/manifest.json?api%5Fkey=not-logged"));
+    CHECK(vc::hasCredentialLikeRemoteQuery(
+        "s3://bucket/manifest.json?Authorization=not-logged#selector"));
+    CHECK_FALSE(vc::hasCredentialLikeRemoteQuery(
+        "https://example.test/manifest.json?versionId=A&generation=2"));
+}
+
+TEST_CASE("fragment-free remote volume specs preserve query bytes")
 {
     const std::string input = "https://example.test/source.zarr?token=x/";
     const auto spec = vc::parseRemoteVolumeSpec(input);
-    // This is the legacy NewFromUrl behavior: resolve first, then trim any
-    // slash at the very end of the resulting byte string.
-    CHECK(spec.sourceUrl == "https://example.test/source.zarr?token=x");
+    CHECK(spec.sourceUrl == input);
     CHECK(spec.portableLocator == spec.sourceUrl);
     CHECK(spec.baseScaleLevel == 0);
+}
+
+TEST_CASE("canonical remote object identity equates S3 and HTTPS spellings")
+{
+    const std::string object = "bucket/path/to/manifest.json";
+    CHECK(vc::canonicalRemoteObjectLocation(
+              "s3://" + object + "?versionId=1#ignored") == "s3://" + object);
+    CHECK(vc::canonicalRemoteObjectLocation(
+              "s3+us-east-1://" + object) == "s3://" + object);
+    CHECK(vc::canonicalRemoteObjectLocation(
+              "https://bucket.s3.us-east-1.amazonaws.com/path/to/manifest.json?token=x") ==
+          "s3://" + object);
+    CHECK(vc::canonicalRemoteObjectLocation(
+              "https://bucket.s3.amazonaws.com/path/to/manifest.json") ==
+          "s3://" + object);
 }

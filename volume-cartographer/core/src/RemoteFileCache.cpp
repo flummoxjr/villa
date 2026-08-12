@@ -1,4 +1,5 @@
 #include "vc/core/util/RemoteFileCache.hpp"
+#include "vc/core/util/RemoteUrl.hpp"
 
 #include "utils/http_fetch.hpp"
 
@@ -137,18 +138,17 @@ struct RemoteClientDetails {
     std::string region;
 };
 
-RemoteClientDetails makeRemoteClientDetails(const vc::ResolvedUrl& endpoint, const vc::HttpAuth& explicitAuth)
+RemoteClientDetails makeRemoteClientDetails(
+    const vc::ResolvedUrl& endpoint,
+    const vc::HttpAuth& explicitAuth)
 {
     RemoteClientDetails details;
     details.config.transfer_timeout = std::chrono::seconds{60};
     details.config.connect_timeout = std::chrono::seconds{10};
     details.config.max_retries = 2;
-    details.config.aws_auth = explicitAuth;
+    const auto policy = vc::remoteAccessPolicy(endpoint, explicitAuth);
+    details.config.aws_auth = policy.auth;
     details.isS3 = endpoint.useAwsSigv4;
-    if (details.isS3 && details.config.aws_auth.empty())
-        details.config.aws_auth = vc::loadAwsCredentials();
-    if (details.isS3 && details.config.aws_auth.region.empty())
-        details.config.aws_auth.region = endpoint.awsRegion;
     details.credentialsLoaded = !details.config.aws_auth.empty();
     details.region = details.config.aws_auth.region;
     return details;
