@@ -229,3 +229,56 @@ async def _wait_for_job(
                     break
             # Re-read authoritative status after the fallback interval or a
             # terminal notification.
+
+
+async def _wait_for_manager_run(
+    run_id: str,
+    wait: bool,
+    initial_result: dict[str, Any],
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Poll a durable Lasagna Manager record without terminal-log scraping.
+
+    Manager processes outlive VC3D, so their lifecycle authority is the v2 run
+    record rather than the bridge's in-memory job registry. Only newly observed
+    structured progress and log-tail content is forwarded to MCP clients.
+    """
+    if not wait:
+        return initial_result
+
+    terminal = {"completed", "failed", "cancelled", "interrupted", "unknown"}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + DEFAULT_WAIT_TIMEOUT_S
+    seen_tail: list[str] = []
+    previous_progress: Any = None
+    report_seq = 0
+    reporting = ctx is not None
+    while True:
+        status = await _call(
+            "manager.run_status", {"runId": run_id, "tailLines": 200}
+        )
+        messages: list[str] = []
+        progress = status.get("transfer_progress") or status.get("progress")
+        if progress is not None and progress != previous_progress:
+            messages.append(
+                json.dumps(progress, separators=(",", ":"), sort_keys=True)
+            )
+            previous_progress = progress
+        tail = status.get("log_tail") or []
+        if isinstance(tail, list):
+            messages.extend(str(line) for line in _new_tail_lines(seen_tail, tail))
+            seen_tail = [str(line) for line in tail]
+        if reporting:
+            for message in messages:
+                report_seq += 1
+                reporting = await _report_progress(
+                    ctx, report_seq, message, PROGRESS_REPORT_TIMEOUT_S
+                )
+                if not reporting:
+                    break
+
+        if status.get("status") in terminal:
+            return {**initial_result, **status}
+        if loop.time() >= deadline:
+            return {**initial_result, **status, "waitTimedOut": True}
+        await asyncio.sleep(min(POLL_INTERVAL_S, deadline - loop.time()))

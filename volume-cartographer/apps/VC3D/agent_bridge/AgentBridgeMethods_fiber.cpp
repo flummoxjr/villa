@@ -29,6 +29,23 @@ AgentBridgeParam positiveScale()
     return param;
 }
 
+AgentBridgeParam numberAtLeast(const QString& name, double defaultValue,
+                               double minimum, bool exclusive = false)
+{
+    AgentBridgeParam param = Params::optionalNumber(name, defaultValue);
+    param.minimum = minimum;
+    param.exclusiveMinimum = exclusive;
+    return param;
+}
+
+AgentBridgeParam integerAtLeast(const QString& name, int defaultValue,
+                                int minimum)
+{
+    AgentBridgeParam param = Params::optionalInteger(name, defaultValue);
+    param.minimum = minimum;
+    return param;
+}
+
 }  // namespace
 
 
@@ -168,4 +185,47 @@ void AgentBridgeServer::registerFiberHandlers()
             .mcp = Mcp::exact(QStringLiteral("vc3d_fiber_import")),
         },
         [this](const QJsonValue& p) { return handleFiberImport(p); });
+
+    registerMethod(
+        {
+            .name = QStringLiteral("fiber.trace_metric"),
+            .params = {
+                fiberId(QStringLiteral("fiberId"), false),
+                Params::optionalString(QStringLiteral("fiberLocation")),
+                Params::optionalString(QStringLiteral("fiberManifestLocation")),
+                Params::optionalString(QStringLiteral("normalManifestLocation")),
+                Params::optionalString(QStringLiteral("remoteCacheDir")),
+                Params::optionalNumber(QStringLiteral("voxelSizeUm")),
+                numberAtLeast(QStringLiteral("errorThresholdBaseVoxels"), 20.0, 0.0),
+                numberAtLeast(QStringLiteral("cacheGib"), 8.0, 0.0, true),
+                integerAtLeast(QStringLiteral("inferenceScaledownPower"), 2, 0),
+                Params::optionalObject(
+                    QStringLiteral("trace"),
+                    {
+                        numberAtLeast(QStringLiteral("stepVoxels"), 4.0, 0.0, true),
+                        numberAtLeast(QStringLiteral("coneAngleDegrees"), 25.0, 0.0),
+                        numberAtLeast(QStringLiteral("coneAngleStepDegrees"), 5.0, 0.0),
+                        integerAtLeast(QStringLiteral("coneGridSize"), 25, 1),
+                        integerAtLeast(QStringLiteral("beamWidth"), 8, 1),
+                        numberAtLeast(QStringLiteral("beamPruneDistanceVoxels"), 1.0, 0.0),
+                        integerAtLeast(QStringLiteral("beamLookaheadSteps"), 2, 1),
+                        Params::optionalBoolean(QStringLiteral("lazyLookahead"), true),
+                        integerAtLeast(QStringLiteral("lookaheadParentCap"), 32, 0),
+                        integerAtLeast(QStringLiteral("lookaheadRetryParentCap"), 0, 0),
+                        integerAtLeast(QStringLiteral("parallelThreads"), 0, 0),
+                        numberAtLeast(QStringLiteral("smoothnessWeight"), 2.0, 0.0),
+                        numberAtLeast(QStringLiteral("smoothnessNormalWeight"), 0.1, 0.0),
+                        numberAtLeast(QStringLiteral("smoothnessTangentWeight"), 10.0, 0.0),
+                        numberAtLeast(QStringLiteral("smoothnessFreeAngleDegrees"), 0.0, 0.0),
+                        integerAtLeast(QStringLiteral("cumulativeSmoothnessSteps"), 4, 1),
+                        numberAtLeast(QStringLiteral("cumulativeSmoothnessTangentWeight"), 2.0, 0.0),
+                        numberAtLeast(QStringLiteral("maxStepFactor"), 3.0, 0.0, true),
+                    }),
+            },
+            .errors = {-32602, -32000, -32001, -32004, -32007, -32005, -32010},
+            .mcp = Mcp::snakeCase(
+                QStringLiteral("vc3d_fiber_trace_metric"),
+                {QStringLiteral("wait")}),
+        },
+        [this](const QJsonValue& p) { return handleFiberTraceMetric(p); });
 }

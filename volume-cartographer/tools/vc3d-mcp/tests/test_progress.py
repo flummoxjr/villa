@@ -242,6 +242,38 @@ class WaitAndProgressTest(unittest.IsolatedAsyncioTestCase):
         polls = [r for r in self.fake_server.received_requests if r.get("method") == "job.status"]
         self.assertGreaterEqual(len(polls), 1)
 
+    async def test_manager_wait_reports_only_new_structured_progress_and_log(self) -> None:
+        statuses = [
+            {
+                "status": "running",
+                "transfer_progress": {"phase": "download", "objectsDownloaded": 1},
+                "log_tail": ["line A"],
+            },
+            {
+                "status": "running",
+                "transfer_progress": {"phase": "download", "objectsDownloaded": 1},
+                "log_tail": ["line A", "line B"],
+            },
+            {
+                "status": "completed",
+                "transfer_progress": {"phase": "download", "objectsDownloaded": 2},
+                "log_tail": ["line A", "line B"],
+            },
+        ]
+        ctx = _FakeCtx()
+        with mock.patch.object(
+            core, "_call", new=mock.AsyncMock(side_effect=statuses)
+        ):
+            result = await core._wait_for_manager_run(
+                "run-1", True, {"run_id": "run-1"}, ctx
+            )
+        self.assertEqual(result["status"], "completed")
+        messages = [message for _, message in ctx.reports]
+        self.assertEqual(messages.count("line A"), 1)
+        self.assertEqual(messages.count("line B"), 1)
+        structured = [json.loads(message) for message in messages if message.startswith("{")]
+        self.assertEqual([item["objectsDownloaded"] for item in structured], [1, 2])
+
     async def test_progress_forwarded_in_sequence(self) -> None:
         ctx = _FakeCtx()
         result = await vc3d_grow_segment(steps=1, wait=True, ctx=ctx)
@@ -403,7 +435,7 @@ class ToolSchemaTest(unittest.IsolatedAsyncioTestCase):
     """Official-SDK schema assertions over the whole registered tool surface."""
 
     # Assert the exact registered count so schema drift (added/removed tools) is caught.
-    EXPECTED_TOOL_COUNT = 119
+    EXPECTED_TOOL_COUNT = 133
 
     async def test_tool_surface_and_schemas(self) -> None:
         tools = await core.mcp.list_tools()
@@ -427,7 +459,7 @@ class ToolSchemaTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             by_name["vc3d_switch_workspace"]["properties"]["name"]["enum"],
-            ["main", "lasagna", "fiber_slice"],
+            ["main", "lasagna", "spiral", "fiber_slice"],
         )
         self.assertEqual(
             by_name["vc3d_atlas_search_start"]["properties"]["mode"]["enum"],

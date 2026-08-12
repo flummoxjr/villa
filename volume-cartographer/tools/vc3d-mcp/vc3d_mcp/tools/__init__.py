@@ -14,6 +14,7 @@ from . import (  # noqa: F401  (imported for their registration side effects)
     flatten,
     jobs,
     lasagna,
+    manager,
     manual_add,
     points,
     review,

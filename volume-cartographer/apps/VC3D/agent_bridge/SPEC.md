@@ -397,7 +397,11 @@ still-running job id.
 
 Without `file_path`, `vc3d_screenshot` decodes inline PNG data into FastMCP
 image content. With `file_path`, it returns the bridge's file result and does
-not include inline image data.
+not include inline image data. `waitForRender:true` waits asynchronously for a
+displayed frame, render quiescence, and zero base/overlay fetches across two
+event-loop turns before capture. `renderTimeoutMs` bounds that wait and returns
+a structured timeout instead of a premature blank image. Set
+`waitForRender:false` when an immediate diagnostic capture is intentional.
 
 ## MCP tool map
 
@@ -410,6 +414,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_add_point_collection` | `points.add_collection` |
 | `vc3d_append_segment_mask` | `segment.append_mask` | Append a volume-image layer to a segment's mask. Blocks until the render completes (130 s client timeout); requires a current volume. |
 | `vc3d_apply_anchor_offset` | `points.apply_anchor_offset` |
+| `vc3d_attach_lasagna_manifest` | `lasagna.attach_manifest` | Transactionally attach a local or remote Lasagna/Fiber3D manifest through VC3D's bounded exact-byte cache; ambiguous provenance is reported rather than guessed. |
 | `vc3d_attach_segments` | `segments.attach` | Attach a local tifxyz segment, or a folder containing tifxyz segments, to the open volume package. |
 | `vc3d_attach_volume` | `volume.attach` | Attach one local zarr volume or remote `.zarr` URL to the open project without changing the current primary volume. Returns a `volume` job; compose with `vc3d_list_overlay_volumes` and `vc3d_set_overlay` to display it. |
 | `vc3d_atlas_open_result` | `atlas.open_result` |
@@ -421,7 +426,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_atlas_search_start` | `atlas.search_start` |
 | `vc3d_atlas_status` | `atlas.status` |
 | `vc3d_auto_fill_windings` | `points.auto_fill_windings` |
-| `vc3d_cancel_job` | `job.cancel` | Request cancellation of a running job by `jobId` (or by `source`). Only `tool`/`atlas`/`seeding`/`lasagna` jobs are cancellable; `growth`/`flatten`/`catalog`/`volume`/`autosave` return an error. Request-only — poll `vc3d_job_status` for the terminal state. |
+| `vc3d_cancel_job` | `job.cancel` | Request cancellation of a running job by `jobId` (or by `source`). `tool`/`atlas`/`seeding`/`lasagna`/`fiber_metric` jobs are cancellable; `growth`/`flatten`/`catalog`/`volume`/`autosave` return an error. Request-only — poll `vc3d_job_status` for the terminal state. |
 | `vc3d_center_viewer` | `viewer.center_on_point` | Center a viewer pane on a 3D volume point. |
 | `vc3d_clear_all_points` | `points.clear_all` |
 | `vc3d_clear_point_collection` | `points.clear_collection` |
@@ -446,6 +451,7 @@ is the sole bridge method without an MCP tool.
 | `vc3d_fiber_save` | `fiber.save` |
 | `vc3d_fiber_set_follow` | `fiber.set_follow` |
 | `vc3d_fiber_set_tag` | `fiber.set_tag` |
+| `vc3d_fiber_trace_metric` | `fiber.trace_metric` | Run the native Fiber3D trace metric against local or remote manifests as a cancellable job, with coordinate-identity validation and structured metrics. |
 | `vc3d_flatten_abf` | `flatten.abf` |
 | `vc3d_flatten_slim` | `flatten.slim` |
 | `vc3d_flatten_straighten` | `flatten.straighten` |
@@ -472,6 +478,18 @@ is the sole bridge method without an MCP tool.
 | `vc3d_list_attached_volumes` | `volume.list` | List volume ids already attached to the open package; this does not discover catalog data available to open. |
 | `vc3d_load_points_json` | `points.load_json` |
 | `vc3d_load_points_segment_path` | `points.load_segment_path` |
+| `vc3d_manager_attach_run` | `manager.attach_run` | Validate and explicitly attach a completed manager inference, its canonical remote source view, and matching Open Data coordinate tags in one transaction. |
+| `vc3d_manager_cancel_run` | `manager.run_cancel` | Idempotently cancel a durable manager run and its process tree while preserving complete cache objects. |
+| `vc3d_manager_get_run` | `manager.run_status` | Return lifecycle state, structured transfer progress, artifacts, and a bounded log tail. |
+| `vc3d_manager_list_runs` | `manager.runs` | Filter durable prefetch, inference, and training records. |
+| `vc3d_manager_list_snapshots` | `manager.snapshots` | Discover Fiber3D and Lasagna checkpoints. |
+| `vc3d_manager_list_volumes` | `manager.volumes` | List typed canonical Open Data identities, portable base-scale locators, and cached scales. |
+| `vc3d_manager_prefetch` | `manager.prefetch` | Start a durable resumable full-scale or bounded L0-XYZ-region prefetch. |
+| `vc3d_manager_refresh_catalog` | `manager.catalog_refresh` | Conditionally revalidate the manager catalog and expose stale-cache warnings. |
+| `vc3d_manager_run_inference` | `manager.inference_run` | Start Fiber3D or Lasagna inference with an explicit on-demand, region-prefetch, or full-prefetch source mode. |
+| `vc3d_manager_run_training` | `manager.training_run` | Start durable Fiber3D or Lasagna training with opaque config, resume, device, and DDP options. |
+| `vc3d_manager_status` | `manager.status` | Report manager, detached-runner, catalog, cache, disk-floor, and remote-access capabilities. |
+| `vc3d_manager_validate_run` | `manager.validate_run` | Validate artifacts and immutable Open Data coordinate/source provenance before attachment. |
 | `vc3d_manual_add_begin` | `segmentation.manual_add.begin` |
 | `vc3d_manual_add_finish` | `segmentation.manual_add.finish` |
 | `vc3d_manual_add_set_interpolation` | `segmentation.manual_add.set_interpolation` |

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
+from mcp.server.fastmcp import Context
+from pydantic import BaseModel
 from typing_extensions import NotRequired, TypedDict
 
-from ..core import mcp, _call, _strip_none
+from ..core import mcp, _call, _strip_none, _wait_for_job
 
 FIBER_SAVE_TIMEOUT_S = 130.0
 
@@ -15,6 +17,27 @@ class _Position(TypedDict):
     x: float
     y: float
     z: NotRequired[float]
+
+
+class _FiberMetricTrace(BaseModel):
+    stepVoxels: float = 4.0
+    coneAngleDegrees: float = 25.0
+    coneAngleStepDegrees: float = 5.0
+    coneGridSize: int = 25
+    beamWidth: int = 8
+    beamPruneDistanceVoxels: float = 1.0
+    beamLookaheadSteps: int = 2
+    lazyLookahead: bool = True
+    lookaheadParentCap: int = 32
+    lookaheadRetryParentCap: int = 0
+    parallelThreads: int = 0
+    smoothnessWeight: float = 2.0
+    smoothnessNormalWeight: float = 0.1
+    smoothnessTangentWeight: float = 10.0
+    smoothnessFreeAngleDegrees: float = 0.0
+    cumulativeSmoothnessSteps: int = 4
+    cumulativeSmoothnessTangentWeight: float = 2.0
+    maxStepFactor: float = 3.0
 
 
 @mcp.tool()
@@ -169,3 +192,48 @@ async def vc3d_fiber_import(path: str, scale: float = 1.0) -> dict[str, Any]:
     dialog). Imported fibers are saved into the package's fibers directory
     and the fiber list reloads. Returns {"imported", "skipped"}."""
     return await _call("fiber.import", {"path": path, "scale": scale})
+
+
+@mcp.tool()
+async def vc3d_fiber_trace_metric(
+    fiber_id: Optional[str] = None,
+    fiber_location: Optional[str] = None,
+    fiber_manifest_location: Optional[str] = None,
+    normal_manifest_location: Optional[str] = None,
+    remote_cache_dir: Optional[str] = None,
+    voxel_size_um: Optional[float] = None,
+    error_threshold_base_voxels: float = 20.0,
+    cache_gib: float = 8.0,
+    inference_scaledown_power: int = 2,
+    trace: Optional[_FiberMetricTrace] = None,
+    wait: bool = False,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Run the native Fiber3D trace metric as a cancellable VC3D job.
+
+    Supply exactly one of fiber_id (a saved project fiber) or fiber_location
+    (local/HTTPS/S3 JSON). Prediction and normal manifest locations default to
+    the active project's selected Fiber3D and regular Lasagna datasets. Remote
+    explicit mode without a project requires remote_cache_dir. Known Open Data
+    coordinate identities must match; the bridge never silently rescales.
+    """
+    if (fiber_id is None) == (fiber_location is None):
+        raise ValueError("exactly one of fiber_id or fiber_location is required")
+    result = await _call(
+        "fiber.trace_metric",
+        _strip_none(
+            {
+                "fiberId": fiber_id,
+                "fiberLocation": fiber_location,
+                "fiberManifestLocation": fiber_manifest_location,
+                "normalManifestLocation": normal_manifest_location,
+                "remoteCacheDir": remote_cache_dir,
+                "voxelSizeUm": voxel_size_um,
+                "errorThresholdBaseVoxels": error_threshold_base_voxels,
+                "cacheGib": cache_gib,
+                "inferenceScaledownPower": inference_scaledown_power,
+                "trace": trace.model_dump() if trace is not None else None,
+            }
+        ),
+    )
+    return await _wait_for_job(result["jobId"], wait, result, ctx)

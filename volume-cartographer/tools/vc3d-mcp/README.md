@@ -212,6 +212,10 @@ registry records in place because a busy VC3D can time out temporarily.
 
 Inline screenshots cross the local bridge as base64. For large captures, pass
 `file_path` to `vc3d_screenshot` and let VC3D write the PNG directly.
+Screenshots wait for a displayed, quiescent frame by default. Use
+`render_timeout_ms` to bound slow remote-volume rendering, or explicitly set
+`wait_for_render=false` when a potentially incomplete immediate capture is
+useful for diagnostics.
 
 ## What the tools cover
 
@@ -222,6 +226,8 @@ Tool names use a `vc3d_` prefix and snake_case. The surface includes:
 - segment loading, growth, editing, masks, refinement, and review;
 - points, tags, winding annotations, seeding, and push/pull;
 - fiber annotation, Atlas search, and Lasagna workflows;
+- durable Fiber3D/Lasagna prefetch, inference, training, attachment, and native
+  trace metrics against local or remote Open Data;
 - tracing, flattening, rendering, jobs, progress, and cancellation.
 
 The MCP client displays each installed tool with its current description and
@@ -248,6 +254,34 @@ propagates.
 
 Only asynchronous tools expose `wait`; check the generated input schema to see
 whether a tool supports it.
+
+### Remote Open Data inference workflow
+
+Remote Open Data is a first-class lazy source. The manager cache stores
+compressed ML input objects, while the VC3D project cache stores viewer and
+manifest objects; they intentionally share source/coordinate identities rather
+than cache files.
+
+1. Call `vc3d_manager_list_volumes` and retain its `sampleId`, `volumeId`,
+   `sourceLevel`, `portableLocator`, and `coordinateSpace`.
+2. Open the same sample with `vc3d_open_catalog_sample`.
+3. Launch `vc3d_manager_run_inference` with an explicit `source_mode`:
+   `on_demand`, `region_prefetch` plus an L0 XYZ bounding box, or the
+   deliberately explicit `full_prefetch`.
+4. Monitor the durable ID with `vc3d_manager_get_run`, or use `wait=true` to
+   stream only new structured transfer/log updates for up to 30 minutes.
+5. Run `vc3d_manager_validate_run`, then `vc3d_manager_attach_run`. Attachment
+   validates immutable source provenance and transactionally adds the canonical
+   `#vc-base-scale=N` source view and matching output coordinate tags.
+6. Inspect source and output with `vc3d_screenshot`; its default render-ready
+   wait avoids capturing while remote base or overlay chunks are still active.
+7. Call `vc3d_fiber_trace_metric` (optionally with `wait=true`); remote manifests and Zarr objects use the
+   project's bounded exact-byte cache and reject coordinate mismatches.
+
+The `#vc-base-scale` selector is project provenance only and is removed before
+HTTP/S3 requests. Reads from `vesuvius-challenge-open-data` are always anonymous,
+even if the process has stale AWS credentials; other buckets keep the normal
+credential-chain behavior. No RPC accepts or returns credentials.
 
 ## Development
 

@@ -909,6 +909,177 @@
         "type": "object"
       }
     },
+    "fiber.trace_metric": {
+      "errors": [
+        -32602,
+        -32000,
+        -32001,
+        -32004,
+        -32007,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "cacheGib": "cache_gib",
+          "errorThresholdBaseVoxels": "error_threshold_base_voxels",
+          "fiberId": "fiber_id",
+          "fiberLocation": "fiber_location",
+          "fiberManifestLocation": "fiber_manifest_location",
+          "inferenceScaledownPower": "inference_scaledown_power",
+          "normalManifestLocation": "normal_manifest_location",
+          "remoteCacheDir": "remote_cache_dir",
+          "voxelSizeUm": "voxel_size_um"
+        },
+        "tool": "vc3d_fiber_trace_metric"
+      },
+      "params": {
+        "properties": {
+          "cacheGib": {
+            "default": 8,
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "errorThresholdBaseVoxels": {
+            "default": 20,
+            "minimum": 0,
+            "type": "number"
+          },
+          "fiberId": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "fiberLocation": {
+            "type": "string"
+          },
+          "fiberManifestLocation": {
+            "type": "string"
+          },
+          "inferenceScaledownPower": {
+            "default": 2,
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "normalManifestLocation": {
+            "type": "string"
+          },
+          "remoteCacheDir": {
+            "type": "string"
+          },
+          "trace": {
+            "properties": {
+              "beamLookaheadSteps": {
+                "default": 2,
+                "maximum": 2147483647,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "beamPruneDistanceVoxels": {
+                "default": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "beamWidth": {
+                "default": 8,
+                "maximum": 2147483647,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "coneAngleDegrees": {
+                "default": 25,
+                "minimum": 0,
+                "type": "number"
+              },
+              "coneAngleStepDegrees": {
+                "default": 5,
+                "minimum": 0,
+                "type": "number"
+              },
+              "coneGridSize": {
+                "default": 25,
+                "maximum": 2147483647,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "cumulativeSmoothnessSteps": {
+                "default": 4,
+                "maximum": 2147483647,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "cumulativeSmoothnessTangentWeight": {
+                "default": 2,
+                "minimum": 0,
+                "type": "number"
+              },
+              "lazyLookahead": {
+                "default": true,
+                "type": "boolean"
+              },
+              "lookaheadParentCap": {
+                "default": 32,
+                "maximum": 2147483647,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "lookaheadRetryParentCap": {
+                "default": 0,
+                "maximum": 2147483647,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxStepFactor": {
+                "default": 3,
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "parallelThreads": {
+                "default": 0,
+                "maximum": 2147483647,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "smoothnessFreeAngleDegrees": {
+                "default": 0,
+                "minimum": 0,
+                "type": "number"
+              },
+              "smoothnessNormalWeight": {
+                "default": 0.1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "smoothnessTangentWeight": {
+                "default": 10,
+                "minimum": 0,
+                "type": "number"
+              },
+              "smoothnessWeight": {
+                "default": 2,
+                "minimum": 0,
+                "type": "number"
+              },
+              "stepVoxels": {
+                "default": 4,
+                "exclusiveMinimum": 0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "voxelSizeUm": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      }
+    },
     "flatten.abf": {
       "errors": [
         -32602,
@@ -1138,6 +1309,42 @@
         "type": "object"
       }
     },
+    "lasagna.attach_manifest": {
+      "errors": [
+        -32602,
+        -32000,
+        -32004,
+        -32005,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "tool": "vc3d_attach_lasagna_manifest"
+      },
+      "params": {
+        "properties": {
+          "location": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "regular",
+              "fiber_inference"
+            ],
+            "type": "string"
+          },
+          "select": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "location",
+          "role"
+        ],
+        "type": "object"
+      }
+    },
     "lasagna.cancel": {
       "errors": [
         -32602,
@@ -1319,6 +1526,458 @@
         "required": [
           "mode"
         ],
+        "type": "object"
+      }
+    },
+    "manager.attach_run": {
+      "errors": [
+        -32602,
+        -32000,
+        -32005,
+        -32006,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "paramRenames": {
+          "runId": "run_id"
+        },
+        "tool": "vc3d_manager_attach_run"
+      },
+      "params": {
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "select": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.catalog_refresh": {
+      "errors": [
+        -32005,
+        -32006
+      ],
+      "mcp": {
+        "tool": "vc3d_manager_refresh_catalog"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "manager.inference_run": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "bboxXyzxyz": "bbox_xyzxyz",
+          "extraArgs": "extra_args",
+          "legacyConfig": "legacy_config",
+          "remoteInventory": "remote_inventory",
+          "sourceMode": "source_mode"
+        },
+        "tool": "vc3d_manager_run_inference"
+      },
+      "params": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "fiber3d",
+              "lasagna"
+            ],
+            "type": "string"
+          },
+          "bboxXyzxyz": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "extraArgs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "legacyConfig": {
+            "type": "string"
+          },
+          "order": {
+            "default": "z",
+            "enum": [
+              "z",
+              "morton",
+              "random"
+            ],
+            "type": "string"
+          },
+          "remoteInventory": {
+            "default": true,
+            "type": "boolean"
+          },
+          "scale": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "snapshot": {
+            "type": "string"
+          },
+          "sourceMode": {
+            "enum": [
+              "on_demand",
+              "region_prefetch",
+              "full_prefetch"
+            ],
+            "type": "string"
+          },
+          "volume": {
+            "type": "string"
+          },
+          "workers": {
+            "default": 64,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "snapshot",
+          "volume",
+          "scale",
+          "sourceMode"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.prefetch": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "bboxXyzxyz": "bbox_xyzxyz",
+          "remoteInventory": "remote_inventory"
+        },
+        "tool": "vc3d_manager_prefetch"
+      },
+      "params": {
+        "properties": {
+          "bboxXyzxyz": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "order": {
+            "default": "z",
+            "enum": [
+              "z",
+              "morton",
+              "random"
+            ],
+            "type": "string"
+          },
+          "remoteInventory": {
+            "default": true,
+            "type": "boolean"
+          },
+          "scale": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "volume": {
+            "type": "string"
+          },
+          "workers": {
+            "default": 64,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "volume",
+          "scale"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.run_cancel": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007
+      ],
+      "mcp": {
+        "paramRenames": {
+          "runId": "run_id"
+        },
+        "tool": "vc3d_manager_cancel_run"
+      },
+      "params": {
+        "properties": {
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.run_status": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007
+      ],
+      "mcp": {
+        "paramRenames": {
+          "runId": "run_id",
+          "tailLines": "tail_lines"
+        },
+        "tool": "vc3d_manager_get_run"
+      },
+      "params": {
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "tailLines": {
+            "default": 0,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.runs": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006
+      ],
+      "mcp": {
+        "tool": "vc3d_manager_list_runs"
+      },
+      "params": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "fiber3d",
+              "lasagna"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "prefetch",
+              "inference",
+              "training"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "manager.snapshots": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006
+      ],
+      "mcp": {
+        "tool": "vc3d_manager_list_snapshots"
+      },
+      "params": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "fiber3d",
+              "lasagna"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "manager.status": {
+      "errors": [
+        -32005,
+        -32006
+      ],
+      "mcp": {
+        "tool": "vc3d_manager_status"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "manager.training_run": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "configPath": "config_path",
+          "deviceIds": "device_ids",
+          "extraArgs": "extra_args",
+          "resumePath": "resume_path"
+        },
+        "tool": "vc3d_manager_run_training"
+      },
+      "params": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "fiber3d",
+              "lasagna"
+            ],
+            "type": "string"
+          },
+          "configPath": {
+            "type": "string"
+          },
+          "deviceIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "extraArgs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "processes": {
+            "default": 1,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "resumePath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend",
+          "configPath"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.validate_run": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006,
+        -32007,
+        -32009
+      ],
+      "mcp": {
+        "paramRenames": {
+          "runId": "run_id"
+        },
+        "tool": "vc3d_manager_validate_run"
+      },
+      "params": {
+        "properties": {
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "type": "object"
+      }
+    },
+    "manager.volumes": {
+      "errors": [
+        -32602,
+        -32005,
+        -32006
+      ],
+      "mcp": {
+        "paramRenames": {
+          "allowNetwork": "allow_network",
+          "sampleId": "sample_id",
+          "sourceLevel": "source_level"
+        },
+        "tool": "vc3d_manager_list_volumes"
+      },
+      "params": {
+        "properties": {
+          "allowNetwork": {
+            "default": true,
+            "type": "boolean"
+          },
+          "format": {
+            "type": "string"
+          },
+          "sampleId": {
+            "type": "string"
+          },
+          "sourceLevel": {
+            "default": 0,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
         "type": "object"
       }
     },
@@ -2057,7 +2716,7 @@
           "scale": {
             "default": 1,
             "exclusiveMinimum": 0,
-            "maximum": 3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
             "type": "number"
           },
           "segmentId": {
@@ -2104,7 +2763,9 @@
       "mcp": {
         "paramRenames": {
           "filePath": "file_path",
-          "maxDim": "max_dim"
+          "maxDim": "max_dim",
+          "renderTimeoutMs": "render_timeout_ms",
+          "waitForRender": "wait_for_render"
         },
         "tool": "vc3d_screenshot"
       },
@@ -2118,9 +2779,19 @@
             "minimum": -2147483648,
             "type": "integer"
           },
+          "renderTimeoutMs": {
+            "default": 30000,
+            "maximum": 120000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "target": {
             "default": "window",
             "type": "string"
+          },
+          "waitForRender": {
+            "default": true,
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -2810,36 +3481,36 @@
             "type": "integer"
           },
           "high": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           },
           "low": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           },
           "perVertex": {
             "type": "boolean"
           },
           "perVertexLimit": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           },
           "start": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           },
           "step": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           },
           "stop": {
-            "maximum": 3.4028234663852886e+38,
-            "minimum": -3.4028234663852886e+38,
+            "maximum": 3.4028234663852886E+38,
+            "minimum": -3.4028234663852886E+38,
             "type": "number"
           }
         },
