@@ -33,6 +33,7 @@ jobs:
       cli: ${{ steps.filter.outputs.cli }}
       flatboi: ${{ steps.filter.outputs.flatboi }}
       mcp: ${{ steps.filter.outputs.mcp }}
+      spiral_py: ${{ steps.filter.outputs.spiral_py }}
     steps:
       - uses: actions/checkout@v4
       - id: filter
@@ -108,6 +109,9 @@ jobs:
               - '.github/workflows/vc3d-ci.yml'
             mcp:
               - 'volume-cartographer/tools/vc3d-mcp/**'
+              - '.github/workflows/vc3d-ci.yml'
+            spiral_py:
+              - 'volume-cartographer/scripts/spiral/**'
               - '.github/workflows/vc3d-ci.yml'
 
   skip:
@@ -255,7 +259,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.vc3d == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     container:
       image: ghcr.io/scrollprize/vc3d-deps/linux:sha-0c371b1d472c5281b703d65517e980d945da693f
       credentials:
@@ -270,6 +274,15 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.10
         with:
           version: v0.15.0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Create isolated offscreen environment
+        run: |
+          uv venv "$RUNNER_TEMP/vc3d-offscreen" --python 3.14
+          uv pip install \
+            --python "$RUNNER_TEMP/vc3d-offscreen/bin/python" \
+            numpy pillow
       - name: Build and smoke VC3D
         working-directory: volume-cartographer
         run: |
@@ -280,11 +293,19 @@ jobs:
             -DCMAKE_Fortran_COMPILER=flang \
             -DCMAKE_AUTOGEN_PARALLEL=4 \
             -DVC_QUICKBUILD_OPT_LEVEL=0 -DVC_USE_SCCACHE=ON \
-            -DVC_TESTING=OFF -DVC_BUILD_APPS=ON \
+            -DVC_TESTING=ON -DVC_BUILD_APPS=ON \
             -DVC_BUILD_UI_TRACER=ON -DVC_BUILD_FLATBOI=OFF
-          cmake --build build/ci-fast-vc3d --target VC3D --parallel 4
-          QT_QPA_PLATFORM=offscreen python3 apps/VC3D/agent_bridge/test/smoke_offscreen.py \
+          cmake --build build/ci-fast-vc3d \
+            --target VC3D test_spiral_controller --parallel 4
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build/ci-fast-vc3d \
+            --output-on-failure -R '^spiral_controller$'
+          QT_QPA_PLATFORM=offscreen "$RUNNER_TEMP/vc3d-offscreen/bin/python" \
+            apps/VC3D/agent_bridge/test/smoke_offscreen.py \
             --vc3d build/ci-fast-vc3d/bin/VC3D
+          QT_QPA_PLATFORM=offscreen "$RUNNER_TEMP/vc3d-offscreen/bin/python" \
+            apps/VC3D/agent_bridge/test/spiral_offscreen.py \
+            --vc3d build/ci-fast-vc3d/bin/VC3D \
+            --screenshot "$RUNNER_TEMP/spiral-offscreen.png"
           sccache --show-stats
 
   cli-compile:
@@ -379,6 +400,48 @@ jobs:
           PYTHONWARNINGS: error::ResourceWarning
         run: python -m unittest discover -p 'test*.py'
 
+  spiral-python-test:
+    name: Spiral Python suite
+    needs: changes
+    if: needs.changes.outputs.spiral_py == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/scrollprize/vc3d-deps/linux:sha-0c371b1d472c5281b703d65517e980d945da693f
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Create isolated Spiral environment
+        run: |
+          uv venv "$RUNNER_TEMP/spiral-ci" --python 3.14
+          uv pip install \
+            --python "$RUNNER_TEMP/spiral-ci/bin/python" \
+            nanobind pytest -e volume-cartographer/scripts/spiral
+      - name: Build native Spiral helpers
+        run: |
+          cmake -S volume-cartographer -B volume-cartographer/build/ci-spiral-python -G Ninja \
+            -DCMAKE_BUILD_TYPE=QuickBuild \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_Fortran_COMPILER=flang \
+            -DVC_QUICKBUILD_OPT_LEVEL=0 \
+            -DVC_BUILD_PYTHON=ON -DVC_BUILD_APPS=OFF \
+            -DVC_BUILD_UI_TRACER=OFF -DVC_BUILD_FLATBOI=OFF \
+            -DVC_TESTING=OFF \
+            -DPython_EXECUTABLE="$RUNNER_TEMP/spiral-ci/bin/python"
+          cmake --build volume-cartographer/build/ci-spiral-python \
+            --target vc_track_crossings vc_spiral_sampling --parallel 4
+      - name: Test Spiral service and numerical helpers
+        env:
+          PYTHONPATH: ${{ github.workspace }}/volume-cartographer/build/ci-spiral-python/python:${{ github.workspace }}/volume-cartographer/scripts/spiral
+        run: |
+          "$RUNNER_TEMP/spiral-ci/bin/python" -m pytest -q \
+            volume-cartographer/scripts/spiral/tests
+
   # macOS compile is a hard PR gate (parity with the Ubuntu Release cells).
   # Full packaging and packaged-app smoke checks run after merge and on releases.
   macos-build:
@@ -439,7 +502,7 @@ jobs:
 
   ci:
     name: CI
-    needs: [changes, skip, test-core, test-specialized, render-benchmark, vc3d-compile-smoke, cli-compile, flatboi-compile, mcp-test, macos-build]
+    needs: [changes, skip, test-core, test-specialized, render-benchmark, vc3d-compile-smoke, cli-compile, flatboi-compile, mcp-test, spiral-python-test, macos-build]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -455,13 +518,14 @@ jobs:
           R_CLI: ${{ needs.cli-compile.result }}
           R_FLATBOI: ${{ needs.flatboi-compile.result }}
           R_MCP_TEST: ${{ needs.mcp-test.result }}
+          R_SPIRAL_PY: ${{ needs.spiral-python-test.result }}
           R_MACOS: ${{ needs.macos-build.result }}
         run: |
           set -e
-          echo "changes=$R_CHANGES skip=$R_SKIP core=$R_TEST_CORE specialized=$R_TEST_SPECIALIZED render_benchmark=$R_RENDER_BENCHMARK vc3d=$R_VC3D cli=$R_CLI flatboi=$R_FLATBOI mcp=$R_MCP_TEST macos=$R_MACOS"
+          echo "changes=$R_CHANGES skip=$R_SKIP core=$R_TEST_CORE specialized=$R_TEST_SPECIALIZED render_benchmark=$R_RENDER_BENCHMARK vc3d=$R_VC3D cli=$R_CLI flatboi=$R_FLATBOI mcp=$R_MCP_TEST spiral_py=$R_SPIRAL_PY macos=$R_MACOS"
           # All non-skipped jobs must succeed (or be skipped legitimately).
           fail=0
-          for r in "$R_CHANGES" "$R_SKIP" "$R_TEST_CORE" "$R_TEST_SPECIALIZED" "$R_RENDER_BENCHMARK" "$R_VC3D" "$R_CLI" "$R_FLATBOI" "$R_MCP_TEST" "$R_MACOS"; do
+          for r in "$R_CHANGES" "$R_SKIP" "$R_TEST_CORE" "$R_TEST_SPECIALIZED" "$R_RENDER_BENCHMARK" "$R_VC3D" "$R_CLI" "$R_FLATBOI" "$R_MCP_TEST" "$R_SPIRAL_PY" "$R_MACOS"; do
             case "$r" in
               success|skipped) ;;
               *) fail=1 ;;
