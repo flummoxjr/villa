@@ -39,6 +39,7 @@ class ManagerConfig:
     atlas_dir: str = ""
     upload_staging_s3: str = ""
     catalog_max_age_seconds: int = 3600
+    cache_min_free_gib: float = 10.0
     params: tuple[str, ...] = DEFAULT_INFERENCE_PARAMS
     rclone_params: tuple[str, ...] = DEFAULT_RCLONE_PARAMS
 
@@ -90,6 +91,12 @@ def _validate(raw: dict[str, Any]) -> ManagerConfig:
         age = raw["catalog_max_age_seconds"]
         if not isinstance(age, int) or isinstance(age, bool) or age < 0:
             raise ValueError("catalog_max_age_seconds must be a non-negative integer")
+    if "cache_min_free_gib" in raw:
+        value = raw["cache_min_free_gib"]
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or value < 0):
+            raise ValueError("cache_min_free_gib must be a non-negative number")
+        raw["cache_min_free_gib"] = float(value)
     return ManagerConfig(**raw)
 
 
@@ -118,6 +125,8 @@ def render_config(config: ManagerConfig = ManagerConfig()) -> str:
         f"atlas_dir = {_toml_string(values['atlas_dir'])}",
         f"upload_staging_s3 = {_toml_string(values['upload_staging_s3'])}",
         f"catalog_max_age_seconds = {values['catalog_max_age_seconds']}",
+        "# Refuse new managed downloads before free disk space falls below this value.",
+        f"cache_min_free_gib = {values['cache_min_free_gib']}",
         "# Default backend arguments; arguments after `inference run ... --` override these.",
         f"params = [{params}]",
         "# Bulk staging-upload arguments passed to `rclone copy`.",
