@@ -355,7 +355,12 @@ class NamedSessionTests(unittest.TestCase):
 
     def test_resolution_describes_inputs_only_until_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "dataset"
+            # macOS exposes /var through the /private/var symlink.  Service
+            # identities are canonical paths, so make the fixture use the
+            # same identity instead of asserting the spelling returned by
+            # tempfile.
+            base = Path(temporary).resolve()
+            root = base / "dataset"
             root.mkdir()
             _write_scroll_spec(root)
             (root / "umbilicus.json").write_text("{}")
@@ -363,8 +368,8 @@ class NamedSessionTests(unittest.TestCase):
             resolution = resolve_dataset_root(root)
             self.assertNotIn("output_directory", resolution.resolved)
             self.assertNotIn("cache_directory", resolution.resolved)
-            output = Path(temporary) / "output" / "alice"
-            cache = Path(temporary) / "cache"
+            output = base / "output" / "alice"
+            cache = base / "cache"
             spiral_service.bind_service_paths(resolution, output, cache)
             self.assertEqual(resolution.resolved["output_directory"], str(output))
             self.assertEqual(resolution.resolved["cache_directory"], str(cache))
@@ -840,7 +845,7 @@ class ArtifactHttpTests(HttpServiceFixture):
 class DatasetOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        base = Path(self.temporary.name)
+        base = Path(self.temporary.name).resolve()
         self.root = base / "dataset"
         self.root.mkdir()
         _write_scroll_spec(self.root)
@@ -1427,9 +1432,10 @@ class StartupAutosaveSelectionTests(unittest.TestCase):
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.output = Path(self.temporary.name) / "output" / "session-a"
+        base = Path(self.temporary.name).resolve()
+        self.output = base / "output" / "session-a"
         self.output.mkdir(parents=True)
-        self.dataset = str(Path(self.temporary.name) / "dataset")
+        self.dataset = str(base / "dataset")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -1520,7 +1526,7 @@ class AlwaysLoadedSessionTests(HttpServiceFixture):
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        base = Path(self.temporary.name)
+        base = Path(self.temporary.name).resolve()
         self.dataset = base / "dataset"
         self.dataset.mkdir()
         _write_scroll_spec(self.dataset)
@@ -2035,7 +2041,7 @@ def _zip_checkpoint_bytes(payload=b"payload"):
 class CheckpointUploadTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        base = Path(self.temporary.name)
+        base = Path(self.temporary.name).resolve()
         self.root = base / "dataset"
         self.root.mkdir()
         _write_scroll_spec(self.root)

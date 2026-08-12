@@ -145,7 +145,7 @@ class DatasetResolverTests(unittest.TestCase):
 
     def test_conventional_resolution_and_logical_dbm_suffix(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             write_scroll_spec(root)
             (root / "umbilicus.json").write_text("{}")
             (root / "verified_patches").mkdir()
@@ -172,7 +172,7 @@ class DatasetResolverTests(unittest.TestCase):
 
     def test_dbm_ambiguity_is_deterministic(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             write_scroll_spec(root)
             (root / "umbilicus.json").write_text("{}")
             (root / "verified_patches").mkdir()
@@ -1027,7 +1027,8 @@ class ProtocolTests(unittest.TestCase):
             metadata = json.loads(
                 (Path(output) / AUTOSAVE_METADATA_NAME).read_text())
             self.assertEqual(metadata["schema"], AUTOSAVE_METADATA_SCHEMA)
-            self.assertEqual(metadata["session_namespace"], str(output))
+            self.assertEqual(metadata["session_namespace"],
+                             str(Path(output).resolve()))
             self.assertEqual(metadata["dataset_root"], "/datasets/scroll1")
             self.assertEqual(metadata["completed_iterations"], 10)
             self.assertEqual(metadata["checkpoint"], AUTOSAVE_CHECKPOINT_NAME)
