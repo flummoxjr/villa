@@ -70,6 +70,11 @@ def _load_completed_provenance(path: Path) -> tuple[list[object], str | None]:
 
 def _process_start_time(pid: int) -> str | None:
     try:
+        import psutil
+        return f"{psutil.Process(pid).create_time():.6f}"
+    except Exception:
+        pass
+    try:
         return Path(f"/proc/{pid}/stat").read_text().split()[21]
     except (OSError, IndexError):
         return None
@@ -85,11 +90,19 @@ def main(argv: list[str] | None = None) -> int:
     # New tmux launches reserve the window and then persist its atomically
     # returned ID.  Do not race that parent write with our first lifecycle
     # update.  Legacy command records omit the key and start immediately.
-    if "tmux_window_id" in metadata and metadata["tmux_window_id"] is None:
+    launcher = metadata.get("launcher")
+    legacy_tmux_launch = launcher is None and bool(metadata.get("tmux_session"))
+    if (launcher == "tmux" or legacy_tmux_launch) and metadata.get("tmux_window_id") is None:
         for _attempt in range(100):
             time.sleep(0.05)
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             if metadata.get("tmux_window_id") is not None:
+                break
+    if metadata.get("launcher") == "detached" and metadata.get("runner_pid") is None:
+        for _attempt in range(100):
+            time.sleep(0.05)
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if metadata.get("runner_pid") is not None:
                 break
     command_record = json.loads((run_dir / "command.json").read_text(encoding="utf-8"))
     command = command_record["resolved_argv"]
@@ -106,18 +119,34 @@ def main(argv: list[str] | None = None) -> int:
         if child is None:
             raise _RunInterrupted()
         try:
-            os.killpg(child.pid, signum)
-        except ProcessLookupError:
+            if os.name != "nt":
+                os.killpg(child.pid, signum)
+            else:
+                import psutil
+                process = psutil.Process(child.pid)
+                for descendant in process.children(recursive=True):
+                    descendant.terminate()
+                process.terminate()
+        except (ProcessLookupError, OSError):
             pass
 
     signal.signal(signal.SIGINT, forward)
     signal.signal(signal.SIGTERM, forward)
+    if (run_dir / "cancel.json").is_file():
+        kind = str(metadata.get("kind") or "inference")
+        metadata.update(status="cancelled", ended_at=utc_now(), exit_code=130)
+        metadata.setdefault("lifecycle", {})[kind] = "cancelled"
+        metadata["progress"] = {"phase": kind, "state": "cancelled"}
+        atomic_json(metadata_path, metadata)
+        log.close()
+        return 130
     metadata.update(
         status="running", started_at=metadata.get("started_at") or utc_now(),
         pid=os.getpid(), runner_pid=os.getpid(),
         process_start_time=_process_start_time(os.getpid()),
     )
     lifecycle = metadata.setdefault("lifecycle", {})
+    kind = str(metadata.get("kind") or "inference")
     prefetch_details = metadata.setdefault(
         "prefetch", {"started_at": None, "ended_at": None, "error": None},
     )
@@ -129,44 +158,86 @@ def main(argv: list[str] | None = None) -> int:
     atomic_json(metadata_path, metadata)
 
     if prefetch_request is not None:
+        def report_prefetch(value: dict[str, object]) -> None:
+            metadata["progress"] = value
+            metadata["transfer_progress"] = value
+            atomic_json(metadata_path, metadata)
+
         try:
             with redirect_stdout(pane_stdout), redirect_stderr(pane_stderr):
                 print("[las_manager] prefetch started", flush=True)
-                prefetched = execute_prefetch_request(prefetch_request)
+                prefetched = execute_prefetch_request(
+                    prefetch_request,
+                    progress=report_prefetch,
+                    cancelled=lambda: interrupted or (run_dir / "cancel.json").is_file(),
+                )
                 print(f"[las_manager] prefetch completed: {prefetched}", flush=True)
         except _RunInterrupted:
-            lifecycle["prefetch"] = "interrupted"
+            cancelled = (run_dir / "cancel.json").is_file()
+            status = "cancelled" if cancelled else "interrupted"
+            lifecycle["prefetch"] = status
             prefetch_details["ended_at"] = utc_now()
-            metadata.update(status="interrupted", ended_at=utc_now(), exit_code=128 + signal.SIGTERM)
+            metadata.update(status=status, ended_at=utc_now(), exit_code=130 if cancelled else 128 + signal.SIGTERM)
+            metadata["progress"] = {"phase": "prefetch", "state": status}
             atomic_json(metadata_path, metadata)
             log.close()
-            return 128 + signal.SIGTERM
+            return 130 if cancelled else 128 + signal.SIGTERM
         except BaseException as error:
+            cancelled = interrupted or (run_dir / "cancel.json").is_file()
             with redirect_stderr(pane_stderr):
-                print("[las_manager] prefetch failed", file=sys.stderr, flush=True)
-                traceback.print_exc()
-            lifecycle["prefetch"] = "failed"
+                print(
+                    "[las_manager] prefetch cancelled" if cancelled else "[las_manager] prefetch failed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if not cancelled:
+                    traceback.print_exc()
+            lifecycle["prefetch"] = "cancelled" if cancelled else "failed"
             prefetch_details.update(ended_at=utc_now(), error=f"{type(error).__name__}: {error}")
-            metadata.update(status="failed", ended_at=utc_now(), exit_code=1)
+            metadata.update(
+                status="cancelled" if cancelled else "failed",
+                ended_at=utc_now(),
+                exit_code=130 if cancelled else 1,
+            )
             atomic_json(metadata_path, metadata)
             log.close()
-            return 1
+            return 130 if cancelled else 1
         lifecycle["prefetch"] = "completed"
         prefetch_details["ended_at"] = utc_now()
+        metadata["progress"] = {"phase": "prefetch", "state": "completed"}
         atomic_json(metadata_path, metadata)
+    if not command:
+        metadata.update(status="completed", ended_at=utc_now(), exit_code=0)
+        lifecycle[kind] = "completed"
+        metadata["progress"] = {"phase": kind, "state": "completed"}
+        atomic_json(metadata_path, metadata)
+        log.close()
+        return 0
+    child_environment = os.environ.copy()
+    environment_overlay = command_record.get("environment")
+    if isinstance(environment_overlay, dict):
+        child_environment.update({str(key): str(value) for key, value in environment_overlay.items()})
+    popen_kwargs = {
+        "cwd": run_dir,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "env": child_environment,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
     try:
-        child = subprocess.Popen(
-            command, cwd=run_dir, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, start_new_session=True,
-        )
+        child = subprocess.Popen(command, **popen_kwargs)
     except Exception:
         metadata.update(status="failed", ended_at=utc_now(), exit_code=None)
-        metadata["lifecycle"]["inference"] = "failed"
+        metadata["lifecycle"][kind] = "failed"
         atomic_json(metadata_path, metadata)
         log.close()
         raise
     metadata.update(status="running", pid=child.pid, process_start_time=_process_start_time(child.pid))
-    metadata["lifecycle"]["inference"] = "running"
+    metadata["lifecycle"][kind] = "running"
+    metadata["progress"] = {"phase": kind, "state": "running"}
     atomic_json(metadata_path, metadata)
     assert child.stdout is not None
     log.flush()
@@ -183,19 +254,22 @@ def main(argv: list[str] | None = None) -> int:
             # Logging remains authoritative if the pane/client output closes.
             pass
     returncode = child.wait()
-    status = "interrupted" if interrupted else "completed" if returncode == 0 else "failed"
+    cancelled = interrupted or (run_dir / "cancel.json").is_file()
+    status = "cancelled" if cancelled else "completed" if returncode == 0 else "failed"
     metadata.update(status=status, ended_at=utc_now(), exit_code=returncode)
-    metadata["lifecycle"]["inference"] = status
-    provenance_path = run_dir / metadata.get("artifacts", {}).get("provenance", "artifacts/inference.json")
-    inventory, provenance_error = _load_completed_provenance(provenance_path)
-    metadata.setdefault("artifacts", {})["inventory"] = inventory
-    if returncode == 0 and not interrupted and provenance_error:
-        status = "failed"
-        metadata.update(status=status)
-        metadata["completion_error"] = provenance_error
-    elif provenance_error:
-        metadata["provenance_error"] = provenance_error
-    metadata["lifecycle"]["inference"] = status
+    metadata["lifecycle"][kind] = status
+    if kind == "inference":
+        provenance_path = run_dir / metadata.get("artifacts", {}).get("provenance", "artifacts/inference.json")
+        inventory, provenance_error = _load_completed_provenance(provenance_path)
+        metadata.setdefault("artifacts", {})["inventory"] = inventory
+        if returncode == 0 and not cancelled and provenance_error:
+            status = "failed"
+            metadata.update(status=status)
+            metadata["completion_error"] = provenance_error
+        elif provenance_error:
+            metadata["provenance_error"] = provenance_error
+        metadata["lifecycle"][kind] = status
+    metadata["progress"] = {"phase": kind, "state": status}
     atomic_json(metadata_path, metadata)
     log.close()
     return returncode
