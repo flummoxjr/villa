@@ -3,6 +3,7 @@
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LasagnaNormalSampler.hpp"
 #include "vc/lasagna/LineModel.hpp"
+#include "vc/core/util/OpenDataCoordinateIdentity.hpp"
 
 #include <array>
 #include <cstddef>
@@ -243,6 +244,7 @@ struct FiberInput {
     std::vector<cv::Vec3d> linePointsXyzBase;
     std::vector<cv::Vec3d> controlPointsXyzBase;
     std::vector<size_t> controlPointLineIndices;
+    std::optional<vc::core::util::OpenDataCoordinateIdentity> coordinateIdentity;
 };
 
 class FiberPredictionSource {
@@ -514,6 +516,11 @@ struct CandidateScoreDebug {
 #endif
 
 [[nodiscard]] FiberInput loadFiberJson(const std::filesystem::path& path);
+
+// Makes a one-control-point traced polyline evaluable without changing its
+// saved representation. Existing fibers with two or more controls are left
+// byte-for-byte/numerically unchanged. Returns true when anchors were added.
+bool prepareFiberForWholeFiberMetric(FiberInput& fiber);
 
 [[nodiscard]] FiberPredictionTraceScales resolveFiberPredictionTraceScales(
     const vc::lasagna::LasagnaDatasetManifest& manifest,

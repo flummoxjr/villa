@@ -2,6 +2,7 @@
 
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/types/Volume.hpp"
+#include "vc/core/util/OpenDataCoordinateIdentity.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <cmath>
@@ -13,13 +14,7 @@
 
 namespace vc3d::opendata {
 
-struct CoordinateIdentity {
-    std::string coordinateSpace;
-    std::string sourcePath;
-    int sourceCoordinateLevel = 0;
-    std::uint64_t sourceCoordinateScaleFactor = 1;
-    double sourceOriginalResolution = 0.0;
-};
+using CoordinateIdentity = vc::core::util::OpenDataCoordinateIdentity;
 
 inline std::optional<CoordinateIdentity> coordinateIdentityFromTags(
     const std::vector<std::string>& tags)
@@ -27,6 +22,8 @@ inline std::optional<CoordinateIdentity> coordinateIdentityFromTags(
     constexpr std::string_view spacePrefix = "vc-open-data-coordinate-space:";
     constexpr std::string_view levelPrefix =
         "vc-open-data-source-coordinate-level:";
+    constexpr std::string_view factorPrefix =
+        "vc-open-data-source-coordinate-scale-factor:";
     constexpr std::string_view sourcePathPrefix =
         "vc-open-data-source-path:";
     constexpr std::string_view originalResolutionPrefix =
@@ -34,6 +31,7 @@ inline std::optional<CoordinateIdentity> coordinateIdentityFromTags(
     std::optional<std::string> space;
     std::optional<std::string> sourcePath;
     std::optional<int> level;
+    std::optional<std::uint64_t> factor;
     std::optional<double> originalResolution;
     for (const auto& tag : tags) {
         if (tag.rfind(spacePrefix, 0) == 0) {
@@ -49,6 +47,15 @@ inline std::optional<CoordinateIdentity> coordinateIdentityFromTags(
             }
         } else if (tag.rfind(sourcePathPrefix, 0) == 0) {
             sourcePath = tag.substr(sourcePathPrefix.size());
+        } else if (tag.rfind(factorPrefix, 0) == 0) {
+            const auto value = tag.substr(factorPrefix.size());
+            try {
+                std::size_t consumed = 0;
+                const auto parsed = std::stoull(value, &consumed);
+                if (consumed == value.size())
+                    factor = parsed;
+            } catch (...) {
+            }
         } else if (tag.rfind(originalResolutionPrefix, 0) == 0) {
             const auto value = tag.substr(originalResolutionPrefix.size());
             try {
@@ -62,13 +69,17 @@ inline std::optional<CoordinateIdentity> coordinateIdentityFromTags(
     }
     if (!space || space->empty() || !level)
         return std::nullopt;
-    return CoordinateIdentity{
-        *space,
-        sourcePath.value_or(std::string{}),
-        *level,
-        std::uint64_t{1} << *level,
-        originalResolution.value_or(0.0),
-    };
+    try {
+        return vc::core::util::validateOpenDataCoordinateIdentity(CoordinateIdentity{
+            *space,
+            sourcePath.value_or(std::string{}),
+            *level,
+            factor.value_or(std::uint64_t{1} << *level),
+            originalResolution.value_or(0.0),
+        });
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
 }
 
 inline std::optional<CoordinateIdentity> coordinateIdentityForVolume(
@@ -100,7 +111,11 @@ inline std::optional<CoordinateIdentity> coordinateIdentityForVolume(
         !(identity->sourceOriginalResolution > 0.0)) {
         return std::nullopt;
     }
-    return identity;
+    try {
+        return vc::core::util::validateOpenDataCoordinateIdentity(*identity);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
 }
 
 inline utils::Json coordinateIdentityJson(
