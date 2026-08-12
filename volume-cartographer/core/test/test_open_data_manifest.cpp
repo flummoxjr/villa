@@ -7,13 +7,19 @@
 #include "OpenDataSampleProject.hpp"
 #include "OpenDataSegmentCache.hpp"
 #include "vc/core/types/VolumePkg.hpp"
+#include "vc/core/types/Volume.hpp"
+#include "vc/core/types/Array3D.hpp"
 #include "vc/core/util/MemMap.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/lasagna/Dataset.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 using namespace vc3d::opendata;
@@ -42,6 +48,53 @@ struct TestAutosaveRoot {
 };
 
 TestAutosaveRoot testAutosaveRoot;
+
+bool openDataLiveEnabled()
+{
+    const char* value = std::getenv("VC3D_OPEN_DATA_LIVE");
+    return value && std::string_view(value) == "1";
+}
+
+struct ScopedEnvironment {
+    explicit ScopedEnvironment(std::string variable, std::string value)
+        : name(std::move(variable))
+    {
+        if (const char* current = std::getenv(name.c_str()))
+            previous = current;
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value.c_str());
+#else
+        setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+
+    ~ScopedEnvironment()
+    {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), previous ? previous->c_str() : "");
+#else
+        if (previous)
+            setenv(name.c_str(), previous->c_str(), 1);
+        else
+            unsetenv(name.c_str());
+#endif
+    }
+
+    std::string name;
+    std::optional<std::string> previous;
+};
+
+std::uintmax_t directoryBytes(const std::filesystem::path& root)
+{
+    std::uintmax_t total = 0;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
+         !error && iterator != end; iterator.increment(error)) {
+        if (iterator->is_regular_file(error))
+            total += iterator->file_size(error);
+    }
+    return total;
+}
 
 constexpr const char* kFixture = R"({
   "metadata": {
@@ -233,6 +286,7 @@ TEST_CASE("OpenDataManifest parses Lasagna as a distinct typed artifact")
     CHECK(artifacts.front().artifactIndex == 0);
     CHECK(artifacts.front().artifactUrl == "https://example.test/lasagna/volume");
     CHECK(artifacts.front().modelId == "model-7");
+    CHECK_FALSE(artifacts.front().fiberInference);
     CHECK(artifacts.front().sourceCoordinateLevel == 2);
     CHECK(artifacts.front().levelWasExplicit);
     CHECK(artifacts.front().lasagnaVersion == 2);
@@ -243,6 +297,72 @@ TEST_CASE("OpenDataManifest parses Lasagna as a distinct typed artifact")
     missingLevelVolume.artifacts.front().levelParameterPresent = false;
     missingLevelVolume.artifacts.front().sourceCoordinateLevel.reset();
     CHECK(lasagnaArtifacts(sample.id, missingLevelVolume).empty());
+}
+
+TEST_CASE("Open-data Lasagna classifies published Fiber3D artifacts")
+{
+    const auto manifest = parseOpenDataManifest(R"({
+      "metadata":{"samples":{"sample":{"volumes":{"volume":{
+        "properties":{"shape":[101,201,301]},
+        "data":[{
+          "type":"lasagna",
+          "parameters":{"level":1},
+          "origins":[{"path":"sample/representations/predictions/fibers/run/","access_roots":[{
+            "type":"https","url":"https://example.test/","usage":"public-read"
+          }]}]
+        }]
+      }}}}}
+    })");
+    const auto artifacts = lasagnaArtifacts(
+        manifest.samples.front().id,
+        manifest.samples.front().volumes.front());
+    REQUIRE(artifacts.size() == 1);
+    CHECK(artifacts.front().fiberInference);
+    CHECK_FALSE(artifacts.front().lasagnaVersionPresent);
+    CHECK_FALSE(artifacts.front().sourceToBasePresent);
+}
+
+TEST_CASE("Published Lasagna manifests match equivalent HTTPS and S3 locations")
+{
+    const auto manifest = parseOpenDataManifest(R"({
+      "metadata":{"samples":{"PHerc1299":{"volumes":{"20260309130042":{
+        "suffix":"PHerc1299-20260309130042-volume.zarr",
+        "properties":{"pixel_size_um":7.91,"shape":[101,201,301]},
+        "data":[
+          {"type":"zarr","origins":[{"path":"PHerc1299/volumes/PHerc1299-20260309130042-volume.zarr","access_roots":[{
+            "type":"https","url":"https://vesuvius-challenge-open-data.s3.amazonaws.com/","usage":"public-read"
+          }]}]},
+          {"type":"lasagna","parameters":{"level":1,"model_id":"fiber3d"},
+           "origins":[{"path":"PHerc1299/representations/predictions/fibers/run-1/","access_roots":[{
+             "type":"https","url":"https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/","usage":"public-read"
+           }]}]}
+        ]
+      }}}}}
+    })");
+    const std::string https =
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
+        "PHerc1299/representations/predictions/fibers/run-1/data.lasagna.json";
+    const std::string s3 =
+        "s3+us-east-1://vesuvius-challenge-open-data/PHerc1299/"
+        "representations/predictions/fibers/run-1/data.lasagna.json"
+        "?versionId=public#vc-base-scale=1";
+
+    const auto first = matchOpenDataLasagnaManifest(manifest, https);
+    const auto second = matchOpenDataLasagnaManifest(manifest, s3);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(first->info.sampleId == "PHerc1299");
+    CHECK(first->info.volumeId == "20260309130042");
+    CHECK(first->info.fiberInference);
+    CHECK(first->canonicalManifestLocation == https);
+    CHECK(second->canonicalManifestLocation == https + "?versionId=public");
+    CHECK(second->sourceVolumeLongId ==
+          "PHerc1299-20260309130042-volume.zarr");
+    CHECK(second->originalVoxelSizeUm == doctest::Approx(7.91));
+    CHECK(second->info.sourceVolumeLocation ==
+          "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1299/"
+          "volumes/PHerc1299-20260309130042-volume.zarr");
+    CHECK(second->info.originalVoxelSizeUm == doctest::Approx(7.91));
 }
 
 TEST_CASE("Open-data Lasagna attachment handles level artifacts independently")
@@ -625,6 +745,8 @@ TEST_CASE("OpenDataSegmentCache prepares lazy source and generated placeholders"
         CHECK(meta.at("date_last_modified") == "20260602204401");
         CHECK(meta.at("vc_open_data_creation_date") ==
               "2026-06-02T20:44:01.955138Z");
+        CHECK(meta.at("tiff_dimensions") ==
+              nlohmann::json::array({123, 456}));
     }
     CHECK_FALSE(std::filesystem::exists(sourceDir / "x.tif"));
     CHECK_FALSE(std::filesystem::exists(generatedDir / "x.tif"));
@@ -643,6 +765,67 @@ TEST_CASE("OpenDataSegmentCache prepares lazy source and generated placeholders"
     pkg.reset();
     VolumePkg::setAutosaveRoot(previousAutosaveRoot);
     std::filesystem::remove_all(cacheRoot);
+}
+
+TEST_CASE("live Open Data catalog and bounded remote volume cache smoke")
+{
+    if (!openDataLiveEnabled()) {
+        MESSAGE("Set VC3D_OPEN_DATA_LIVE=1 to run the bounded live smoke test.");
+        return;
+    }
+
+    // Public Open Data must remain readable even on hosts with expired ambient
+    // credentials. No credential value is copied into project state.
+    ScopedEnvironment access("AWS_ACCESS_KEY_ID", "VC3D_INTENTIONALLY_STALE");
+    ScopedEnvironment secret("AWS_SECRET_ACCESS_KEY", "VC3D_INTENTIONALLY_STALE");
+    ScopedEnvironment token("AWS_SESSION_TOKEN", "VC3D_INTENTIONALLY_STALE");
+
+    const auto manifest = fetchOpenDataManifest();
+    const auto* sample = manifest.findSample("PHerc0172");
+    REQUIRE(sample != nullptr);
+    constexpr std::string_view fixedVolume =
+        "20241024131838-7.910um-53keV-masked.zarr";
+    const OpenDataArtifact* source = nullptr;
+    for (const auto& volume : sample->volumes) {
+        for (const auto& artifact : volume.artifacts) {
+            if (artifact.sourcePath.find(fixedVolume) != std::string::npos) {
+                source = &artifact;
+                break;
+            }
+        }
+        if (source)
+            break;
+    }
+    REQUIRE(source != nullptr);
+    REQUIRE_FALSE(source->sourcePath.empty());
+    CHECK(source->sourcePath.find('#') == std::string::npos);
+
+    const auto cacheRoot = std::filesystem::temp_directory_path() /
+        ("vc3d_open_data_live_" + std::to_string(vc::memmap::pid()));
+    std::filesystem::remove_all(cacheRoot);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::filesystem::remove_all(path); }
+    } cleanup{cacheRoot};
+
+    const std::string portable = source->sourcePath + "#vc-base-scale=5";
+    auto first = Volume::NewFromUrl(portable, cacheRoot);
+    REQUIRE(first);
+    CHECK(first->baseScaleLevel() == 5);
+    CHECK(first->remoteUrl().find('#') == std::string::npos);
+    CHECK(first->remoteLocator().find("#vc-base-scale=5") != std::string::npos);
+    Array3D<std::uint8_t> region({8, 8, 8});
+    REQUIRE(first->readZYX(region, {0, 0, 0}, 0));
+    first->sharedChunkCache()->waitForPersistentWrites();
+    const auto firstBytes = directoryBytes(cacheRoot);
+    constexpr std::uintmax_t byteCeiling = 32ULL * 1024ULL * 1024ULL;
+    CHECK(firstBytes > 0);
+    CHECK(firstBytes <= byteCeiling);
+
+    auto second = Volume::NewFromUrl(portable, cacheRoot);
+    REQUIRE(second->readZYX(region, {0, 0, 0}, 0));
+    second->sharedChunkCache()->waitForPersistentWrites();
+    CHECK(directoryBytes(cacheRoot) == firstBytes);
 }
 
 TEST_CASE("VolumePkg aggregate open-data folders deduplicate segment lineage")

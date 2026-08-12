@@ -24,7 +24,10 @@ struct OpenDataLasagnaInfo {
     std::string volumeId;
     std::size_t artifactIndex = 0;
     std::string artifactUrl;
+    std::string sourceVolumeLocation;
     std::string modelId;
+    std::optional<double> originalVoxelSizeUm;
+    bool fiberInference = false;
     int sourceCoordinateLevel = 0;
     bool levelWasExplicit = false;
     bool lasagnaVersionPresent = false;
@@ -33,6 +36,20 @@ struct OpenDataLasagnaInfo {
     std::optional<double> sourceToBase;
     std::optional<std::array<std::size_t, 3>> baseShapeZYX;
 };
+
+struct OpenDataLasagnaManifestMatch {
+    OpenDataLasagnaInfo info;
+    std::string canonicalManifestLocation;
+    std::string sourceVolumeLocation;
+    std::string sourceVolumeLongId;
+    std::optional<double> originalVoxelSizeUm;
+};
+
+// Match one concrete .lasagna.json object to exactly one catalog artifact.
+// Equivalent HTTPS, S3, and regional-S3 spellings share the same identity.
+[[nodiscard]] std::optional<OpenDataLasagnaManifestMatch>
+matchOpenDataLasagnaManifest(const OpenDataManifest& manifest,
+                             const std::string& location);
 
 struct ResolvedOpenDataLasagna {
     std::filesystem::path manifestPath;

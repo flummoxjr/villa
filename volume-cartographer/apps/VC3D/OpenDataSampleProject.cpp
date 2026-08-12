@@ -153,6 +153,8 @@ std::vector<std::string> volumeTags(const OpenDataSample& sample,
     if (coordinateLevel) {
         addUnique("vc-open-data-source-coordinate-level:" +
                   std::to_string(*coordinateLevel));
+        addUnique("vc-open-data-source-coordinate-scale-factor:" +
+                  std::to_string(std::uint64_t{1} << *coordinateLevel));
         addUnique("vc-open-data-coordinate-space:" + sample.id + "/" +
                   volume.id + "@L" + std::to_string(*coordinateLevel));
         if (!sourcePath.empty())
@@ -224,6 +226,8 @@ std::vector<std::string> coordinateTags(const OpenDataSample& sample,
 {
     return {
         "vc-open-data-source-coordinate-level:" + std::to_string(level),
+        "vc-open-data-source-coordinate-scale-factor:" +
+            std::to_string(std::uint64_t{1} << level),
         "vc-open-data-coordinate-space:" + coordinateSpaceId(sample, volume, level),
         "vc-open-data-voxel-size-um:" + std::to_string(voxelSize),
         "vc-open-data-source-path:" + sourcePath,
@@ -237,6 +241,7 @@ const std::vector<std::string>& coordinateSingletonPrefixes()
     static const std::vector<std::string> prefixes{
         "vc-open-data-voxel-size-um:",
         "vc-open-data-source-coordinate-level:",
+        "vc-open-data-source-coordinate-scale-factor:",
         "vc-open-data-coordinate-space:",
         "vc-open-data-source-path:",
         "vc-open-data-source-original-resolution:",

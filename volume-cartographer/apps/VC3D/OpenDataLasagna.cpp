@@ -7,6 +7,7 @@
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/HttpFetch.hpp"
 #include "vc/core/util/RemoteFileCache.hpp"
+#include "vc/core/util/RemoteUrl.hpp"
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/ProjectVolumes.hpp"
 #include "utils/zarr.hpp"
@@ -170,12 +171,6 @@ void validatePrepared(const OpenDataLasagnaInfo& info,
         info.sourceCoordinateLevel > 5)
         throw std::runtime_error(
             "Lasagna artifact has missing or invalid parameters.level");
-    if (!info.lasagnaVersionPresent || !info.lasagnaVersion)
-        throw std::runtime_error(
-            "Lasagna artifact has missing or invalid creation_info.lasagna_version");
-    if (!info.sourceToBasePresent || !info.sourceToBase)
-        throw std::runtime_error(
-            "Lasagna artifact has missing or invalid creation_info.source_to_base");
     const auto dataset = vc::lasagna::LasagnaDataset::open(manifestPath);
     const auto& manifest = dataset.manifest();
     if (manifest.version != 2)
@@ -187,10 +182,26 @@ void validatePrepared(const OpenDataLasagnaInfo& info,
         std::abs(manifest.sourceToBase - *info.sourceToBase) > 1.0e-12)
         throw std::runtime_error("Outer and inner source_to_base values disagree");
     if (info.baseShapeZYX) {
-        if (!manifest.baseShapeZYX || *manifest.baseShapeZYX != *info.baseShapeZYX)
+        bool compatible = manifest.baseShapeZYX.has_value();
+        if (compatible) {
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const auto parent = (*info.baseShapeZYX)[axis];
+                const auto inner = (*manifest.baseShapeZYX)[axis];
+                // Published prediction grids may include one upper-edge voxel
+                // when their parent volume has an odd extent.
+                if (inner != parent && inner != parent + 1) {
+                    compatible = false;
+                    break;
+                }
+            }
+        }
+        if (!compatible)
             throw std::runtime_error("Lasagna base_shape_zyx does not match its parent volume");
     }
-    for (const auto* channel : {"grad_mag", "nx", "ny"}) {
+    const std::array<const char*, 3> requiredChannels = info.fiberInference
+        ? std::array<const char*, 3>{"presence", "nx", "ny"}
+        : std::array<const char*, 3>{"grad_mag", "nx", "ny"};
+    for (const auto* channel : requiredChannels) {
         if (!manifest.groupForChannel(channel))
             throw std::runtime_error("Open-data Lasagna artifact is missing required channel '" +
                                      std::string(channel) + "'");
@@ -212,6 +223,7 @@ void validatePrepared(const OpenDataLasagnaInfo& info,
 
 std::vector<std::string> entryTags(const OpenDataLasagnaInfo& info)
 {
+    const auto factor = std::uint64_t{1} << info.sourceCoordinateLevel;
     std::vector<std::string> tags{
         "open-data",
         std::string(kOpenDataLasagnaEntryTag),
@@ -219,10 +231,21 @@ std::vector<std::string> entryTags(const OpenDataLasagnaInfo& info)
         "vc-open-data-volume-id:" + info.volumeId,
         "vc-open-data-source-coordinate-level:" +
             std::to_string(info.sourceCoordinateLevel),
+        "vc-open-data-source-coordinate-scale-factor:" +
+            std::to_string(factor),
         "vc-open-data-coordinate-space:" + info.sampleId + "/" + info.volumeId +
             "@L" + std::to_string(info.sourceCoordinateLevel),
         std::string(kOpenDataLasagnaArtifactTagPrefix) + info.artifactUrl,
     };
+    if (!info.sourceVolumeLocation.empty())
+        tags.push_back("vc-open-data-source-path:" + info.sourceVolumeLocation);
+    if (info.originalVoxelSizeUm && std::isfinite(*info.originalVoxelSizeUm) &&
+        *info.originalVoxelSizeUm > 0.0) {
+        tags.push_back("vc-open-data-source-original-resolution:" +
+                       std::to_string(*info.originalVoxelSizeUm));
+        tags.push_back("vc-open-data-voxel-size-um:" +
+                       std::to_string(*info.originalVoxelSizeUm * factor));
+    }
     if (!info.modelId.empty())
         tags.push_back(std::string(kOpenDataLasagnaModelTagPrefix) + info.modelId);
     return tags;
@@ -386,6 +409,10 @@ std::vector<OpenDataLasagnaInfo> lasagnaArtifacts(
     const OpenDataVolume& volume)
 {
     std::vector<OpenDataLasagnaInfo> result;
+    const auto* source = preferredVolumeArtifact(volume);
+    const std::string sourceLocation = trimSlashes(source
+        ? (source->resolvedUrl.empty() ? source->sourcePath : source->resolvedUrl)
+        : std::string{});
     for (std::size_t artifactIndex = 0;
          artifactIndex < volume.artifacts.size(); ++artifactIndex) {
         const auto& artifact = volume.artifacts[artifactIndex];
@@ -398,7 +425,11 @@ std::vector<OpenDataLasagnaInfo> lasagnaArtifacts(
         info.volumeId = volume.id;
         info.artifactIndex = artifactIndex;
         info.artifactUrl = url;
+        info.sourceVolumeLocation = sourceLocation;
         info.modelId = artifact.modelId.value_or(std::string{});
+        info.originalVoxelSizeUm = volume.pixelSizeUm;
+        info.fiberInference = lowerCopy(url).find(
+            "/representations/predictions/fibers/") != std::string::npos;
         if (!artifact.levelParameterPresent || !artifact.sourceCoordinateLevel)
             continue;
         info.sourceCoordinateLevel = *artifact.sourceCoordinateLevel;
@@ -416,6 +447,57 @@ std::vector<OpenDataLasagnaInfo> lasagnaArtifacts(
         if (duplicate == result.end()) result.push_back(std::move(info));
     }
     return result;
+}
+
+std::optional<OpenDataLasagnaManifestMatch> matchOpenDataLasagnaManifest(
+    const OpenDataManifest& manifest,
+    const std::string& location)
+{
+    const std::string requested = vc::canonicalRemoteObjectLocation(location);
+    const auto slash = requested.find_last_of('/');
+    if (slash == std::string::npos || !requested.ends_with(".lasagna.json"))
+        return std::nullopt;
+    const std::string filename = requested.substr(slash + 1);
+    std::vector<OpenDataLasagnaManifestMatch> matches;
+    for (const auto& sample : manifest.samples) {
+        for (const auto& volume : sample.volumes) {
+            for (const auto& info : lasagnaArtifacts(sample.id, volume)) {
+                const std::string artifact =
+                    vc::canonicalRemoteObjectLocation(info.artifactUrl);
+                if (!requested.starts_with(artifact + "/"))
+                    continue;
+                const auto* source = preferredVolumeArtifact(volume);
+                if (!source)
+                    continue;
+                const std::string sourceLocation = source->resolvedUrl.empty()
+                    ? source->sourcePath : source->resolvedUrl;
+                if (sourceLocation.empty())
+                    continue;
+                std::string canonicalLocation =
+                    joinOpenDataUrl(info.artifactUrl, filename);
+                const auto fragment = location.find('#');
+                const auto query = location.find('?');
+                if (query != std::string::npos &&
+                    (fragment == std::string::npos || query < fragment)) {
+                    canonicalLocation += location.substr(
+                        query,
+                        fragment == std::string::npos
+                            ? std::string::npos
+                            : fragment - query);
+                }
+                matches.push_back({
+                    info,
+                    std::move(canonicalLocation),
+                    sourceLocation,
+                    volume.suffix,
+                    volume.pixelSizeUm,
+                });
+            }
+        }
+    }
+    return matches.size() == 1
+        ? std::optional<OpenDataLasagnaManifestMatch>(std::move(matches.front()))
+        : std::nullopt;
 }
 
 std::filesystem::path lasagnaCacheDir(
@@ -450,7 +532,8 @@ std::filesystem::path prepareOpenDataLasagna(
             if (marker.value("artifact_url", std::string{}) == info.artifactUrl &&
                 marker.value("sample_id", std::string{}) == info.sampleId &&
                 marker.value("volume_id", std::string{}) == info.volumeId &&
-                marker.value("model_id", std::string{}) == info.modelId) {
+                marker.value("model_id", std::string{}) == info.modelId &&
+                marker.value("fiber_inference", false) == info.fiberInference) {
                 const auto manifest = finalDir /
                     marker.value("manifest_file", std::string{});
                 if (std::filesystem::is_regular_file(manifest)) {
@@ -485,6 +568,7 @@ std::filesystem::path prepareOpenDataLasagna(
             {"sample_id", info.sampleId},
             {"volume_id", info.volumeId},
             {"model_id", info.modelId},
+            {"fiber_inference", info.fiberInference},
             {"source_coordinate_level", info.sourceCoordinateLevel},
             {"manifest_file", relativeName},
         };
@@ -494,9 +578,17 @@ std::filesystem::path prepareOpenDataLasagna(
             marker["source_to_base"] = *info.sourceToBase;
         if (info.baseShapeZYX)
             marker["base_shape_zyx"] = *info.baseShapeZYX;
-        validatePrepared(info, cached.path);
-        detail::writeStringAtomic(
-            finalDir / vc::lasagna::kLasagnaRemoteMarker, marker.dump(2));
+        // LasagnaDataset resolves relative Zarr groups through this marker.
+        // Publish it before validation, and remove it if validation fails so a
+        // later request can retry cleanly while reusing the cached manifest.
+        detail::writeStringAtomic(markerPath, marker.dump(2));
+        try {
+            validatePrepared(info, cached.path);
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove(markerPath, ec);
+            throw;
+        }
         return cached.path;
     } catch (const std::exception& e) {
         if (errorOut) *errorOut = e.what();
@@ -558,17 +650,27 @@ int attachOpenDataLasagna(VolumePkg& pkg,
                 for (auto& prepared :
                      vc::lasagna::prepareLasagnaProjectVolumes(
                          dataset, manifest.string())) {
+                    for (const auto& tag : tags) {
+                        if (std::find(prepared.tags.begin(), prepared.tags.end(),
+                                      tag) == prepared.tags.end()) {
+                            prepared.tags.push_back(tag);
+                        }
+                    }
                     volumes.push_back({
                         std::move(prepared.location), std::move(prepared.tags),
                         std::move(prepared.volume)});
                 }
                 const auto result = pkg.attachPreparedLasagnaDataset(
-                    manifest.string(), tags, false, volumes, remoteCacheRoot,
-                    true, true,
+                    manifest.string(), tags, info.fiberInference, volumes,
+                    remoteCacheRoot, true, true,
                     {std::string(kOpenDataLasagnaArtifactTagPrefix),
                      std::string(kOpenDataLasagnaModelTagPrefix),
                      "vc-open-data-source-coordinate-level:",
-                     "vc-open-data-coordinate-space:"});
+                     "vc-open-data-source-coordinate-scale-factor:",
+                     "vc-open-data-coordinate-space:",
+                     "vc-open-data-source-path:",
+                     "vc-open-data-source-original-resolution:",
+                     "vc-open-data-voxel-size-um:"});
                 if (result == VolumePkg::AttachLasagnaResult::VolumeIdConflict)
                     throw std::runtime_error(
                         "a Lasagna volume id conflicts with the project");
@@ -585,7 +687,7 @@ int attachOpenDataLasagna(VolumePkg& pkg,
     }
 
     std::vector<std::string> stale;
-    for (const auto& entry : pkg.lasagnaDatasetEntries()) {
+    for (const auto& entry : pkg.allLasagnaDatasetEntries()) {
         if (!hasTag(entry.tags, kOpenDataLasagnaEntryTag) ||
             tagValue(entry.tags, kOpenDataSampleIdTagPrefix) != sample.id)
             continue;
