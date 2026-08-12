@@ -2436,6 +2436,11 @@ def main(argv=None):
                              f"{default_api_key_path()} when omitted")
     parser.add_argument("--nonce", default=None,
                         help="Ephemeral credential for a VC3D-owned local process")
+    parser.add_argument(
+        "--credential-environment-variable", default=None, metavar="NAME",
+        help="Read an ephemeral credential from NAME for a VC3D-owned "
+             "loopback child process. The value is removed from this process "
+             "environment after startup and is never printed.")
     parser.add_argument("--parent-pid", type=int, default=0)
     parser.add_argument("--dataset", required=True,
                         help="Dataset root owned by this service (inputs only; "
@@ -2496,9 +2501,14 @@ def main(argv=None):
             parser.error(f"--config is not a valid configuration: {exc}")
 
     loopback = _is_loopback(args.bind)
-    if not loopback and args.nonce:
-        parser.error("--nonce is only for VC3D-owned loopback processes; use the "
-                     "API key file for network binds")
+    if args.nonce and args.credential_environment_variable:
+        parser.error("--nonce and --credential-environment-variable are mutually exclusive")
+    if args.credential_environment_variable and not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", args.credential_environment_variable):
+        parser.error("--credential-environment-variable must name an environment variable")
+    if not loopback and (args.nonce or args.credential_environment_variable):
+        parser.error("ephemeral credentials are only for VC3D-owned loopback "
+                     "processes; use the API key file for network binds")
 
     # Deployment roots are bound once at startup. --output owns every piece
     # of generated state; the dataset root holds inputs only, so both the
@@ -2519,14 +2529,19 @@ def main(argv=None):
     credentials = []
     if args.nonce:
         credentials.append(args.nonce)
+    elif args.credential_environment_variable:
+        credential = os.environ.pop(args.credential_environment_variable, "")
+        if not credential:
+            parser.error("the credential environment variable is missing or empty")
+        credentials.append(credential)
     else:
         key_path = Path(args.api_key_file).expanduser() if args.api_key_file \
             else default_api_key_path()
         key, created = load_or_create_api_key(key_path)
         credentials.append(key)
         print(f"SPIRAL_SERVICE_KEY_FILE {key_path}", flush=True)
-        print(f"Spiral API key ({'generated' if created else 'reused'}; copy "
-              f"into VC3D): {key}", flush=True)
+        print(f"Spiral API key {'generated' if created else 'reused'} in the "
+              "advertised key file", flush=True)
 
     session_lease = None
     dataset_resolution = resolve_dataset_root(args.dataset)

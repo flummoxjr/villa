@@ -2938,6 +2938,34 @@ class ServiceProcessTests(unittest.TestCase):
                 process.wait(10)
                 process.stdout.close()
 
+    def test_child_environment_credential_never_appears_in_arguments_or_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            variable = "VC3D_TEST_EPHEMERAL_CREDENTIAL"
+            secret = "spiral-test-secret-that-must-not-leak"
+            process = self._launch([
+                "--port", "0",
+                "--credential-environment-variable", variable,
+            ] + self._dataset_arguments(temporary), temporary,
+                env={variable: secret})
+            try:
+                lines = self._read_until_ready(process)
+                joined = "\n".join(lines)
+                self.assertNotIn(secret, joined)
+                self.assertNotIn(secret, " ".join(process.args))
+                ready = next(line for line in lines
+                             if line.startswith("SPIRAL_SERVICE_READY"))
+                port = int(ready.split("port=")[1].split()[0])
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/health",
+                    headers={"Authorization": f"Bearer {secret}"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    self.assertEqual(json.loads(response.read())["api_version"],
+                                     API_VERSION)
+            finally:
+                process.terminate()
+                process.wait(10)
+                process.stdout.close()
+
     def test_selected_gpus_are_reported_by_health(self):
         with tempfile.TemporaryDirectory() as temporary:
             key_file = Path(temporary) / "key"
