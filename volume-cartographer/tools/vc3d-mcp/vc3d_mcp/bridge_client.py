@@ -23,6 +23,7 @@ HANDSHAKE_RE = re.compile(
 
 REGISTRY_DIR = os.path.join(os.path.expanduser("~"), ".vc3d", "agent_bridge")
 PROGRESS_QUEUE_SIZE = 64
+SPIRAL_EVENT_QUEUE_SIZE = 200
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,7 @@ class BridgeClient:
         self._next_id = 1
         self._closed = False
         self._job_progress: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
+        self._spiral_events: set[asyncio.Queue[dict[str, Any]]] = set()
 
     @staticmethod
     def resolve_socket_path(configured: str) -> str:
@@ -212,6 +214,24 @@ class BridgeClient:
             subscribers.discard(queue)
             if not subscribers:
                 self._job_progress.pop(job_id, None)
+
+    @asynccontextmanager
+    async def subscribe_spiral_events(
+        self,
+    ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
+        """Yield a bounded best-effort queue of controller-cursor events.
+
+        Spiral waits always pair this notification stream with cursor polling,
+        so dropping an old queue item cannot lose an event permanently.
+        """
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=SPIRAL_EVENT_QUEUE_SIZE
+        )
+        self._spiral_events.add(queue)
+        try:
+            yield queue
+        finally:
+            self._spiral_events.discard(queue)
 
     async def close(self) -> None:
         self._closed = True
@@ -314,6 +334,13 @@ class BridgeClient:
                 job_id = params.get("jobId") if isinstance(params, dict) else None
                 if isinstance(job_id, str):
                     for queue in tuple(self._job_progress.get(job_id, ())):
+                        if queue.full():
+                            queue.get_nowait()
+                        queue.put_nowait(params)
+            elif msg.get("method") == "spiral.event":
+                params = msg.get("params")
+                if isinstance(params, dict):
+                    for queue in tuple(self._spiral_events):
                         if queue.full():
                             queue.get_nowait()
                         queue.put_nowait(params)

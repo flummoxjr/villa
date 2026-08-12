@@ -128,6 +128,7 @@ void AgentBridgeServer::registerLasagnaHandlers()
                     {
                         QStringLiteral("main"),
                         QStringLiteral("lasagna"),
+                        QStringLiteral("spiral"),
                         QStringLiteral("fiber_slice"),
                     }),
             },

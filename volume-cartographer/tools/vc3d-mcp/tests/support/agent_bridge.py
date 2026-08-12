@@ -32,6 +32,12 @@ class FakeAgentBridgeServer:
         self._job_kinds: dict[str, str] = {}
         # job_id -> live record answered by job.status (state grows to terminal).
         self._jobs: dict[str, dict] = {}
+        self._spiral_operation = {
+            "operationId": "spiral-op-test",
+            "kind": "run",
+            "state": "running",
+            "eventStartCursor": 0,
+        }
         # Segments that have been materialized (fetched). "seg-ph" starts as an
         # unfetched open-data placeholder; fetching it adds it here so a
         # subsequent segments.activate succeeds -- the fetch+retry compose.
@@ -189,6 +195,42 @@ class FakeAgentBridgeServer:
                 result={"jobId": job_id, "kind": "atlas.fiber_search", "source": "atlas"},
             )
             self._start_job(job_id)
+        elif method == "spiral.run":
+            self._spiral_operation = {
+                "operationId": "spiral-op-test",
+                "kind": "run",
+                "state": "running",
+                "eventStartCursor": 0,
+            }
+            await self._reply(writer, req_id, result=dict(self._spiral_operation))
+        elif method == "spiral.operation_status":
+            event = {
+                "cursor": 1,
+                "connectionEpoch": 1,
+                "kind": "operation",
+                "severity": "info",
+                "text": "Spiral operation succeeded",
+                "payload": {"operationId": "spiral-op-test", "state": "succeeded"},
+            }
+            # Deliberately notify before the first authoritative status reply.
+            # A correctly ordered MCP wait has already subscribed.
+            await self._broadcast_spiral(event)
+            self._spiral_operation["state"] = "succeeded"
+            await self._reply(writer, req_id, result=dict(self._spiral_operation))
+        elif method == "spiral.events":
+            cursor = int(params.get("cursor", 0))
+            events = [] if cursor >= 1 else [{
+                "cursor": 1,
+                "connectionEpoch": 1,
+                "kind": "operation",
+                "severity": "info",
+                "text": "Spiral operation succeeded",
+                "payload": {"operationId": "spiral-op-test", "state": "succeeded"},
+            }]
+            await self._reply(writer, req_id, result={
+                "events": events, "nextCursor": 1, "latestCursor": 1,
+                "dropped": 0, "cursorReset": False, "connectionEpoch": 1,
+            })
         elif method == "never_replies":
             return  # deliberately no response (cancel / disconnect tests)
         elif method == "lasagna.start_optimization":
@@ -529,6 +571,11 @@ class FakeAgentBridgeServer:
 
     async def _broadcast(self, params: dict) -> None:
         msg = {"jsonrpc": "2.0", "method": "job.progress", "params": params}
+        for w in list(self._writers):
+            await self._send(w, msg)
+
+    async def _broadcast_spiral(self, params: dict) -> None:
+        msg = {"jsonrpc": "2.0", "method": "spiral.event", "params": params}
         for w in list(self._writers):
             await self._send(w, msg)
 

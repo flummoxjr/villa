@@ -393,7 +393,18 @@ failure never changes the job result, while task cancellation still
 propagates. Waits cap at 30 minutes and return `waitTimedOut:true` with the
 still-running job id.
 
+Spiral launch tools use the same `wait=false` default but follow the shared
+application-lifetime controller instead of the generic job registry. The MCP
+subscribes to `spiral.event` before its first operation-status read and merges
+notifications with `spiral.events` cursor polling. This prevents lost wakeups
+and recovers bounded notification drops. Spiral waits have the same 30-minute
+cap and return `waitTimedOut:true` with the current `spiral-op-*` record.
+
 `vc3d_wait_job` applies the same behavior to an existing job.
+
+`workspace.switch` accepts `spiral` in addition to the existing workspaces, so
+agents can inspect the same application-lifetime controller state and preview
+that the GUI uses before calling `screenshot.capture`.
 
 Without `file_path`, `vc3d_screenshot` decodes inline PNG data into FastMCP
 image content. With `file_path`, it returns the bridge's file result and does
@@ -538,6 +549,26 @@ is the sole bridge method without an MCP tool.
 | `vc3d_set_segment_tag` | `tags.set` |
 | `vc3d_set_wrap_annotation_mode` | `wrap_annotation.set_mode` | Enable/disable "Same-wrap annotation mode" (prerequisite for the shift+E commit workflow; seed the preview via `vc3d_shift_click`). |
 | `vc3d_shift_click` | `canvas.shift_click` | Shift+click convenience: the canonical place-point / set-focus gesture. |
+| `vc3d_spiral_status` | `spiral.status` | Inspect the shared connection, resident session, event cursor, and operations without exposing credentials. |
+| `vc3d_spiral_list_profiles` | `spiral.profiles` | List sanitized saved profiles and credential-source availability. |
+| `vc3d_spiral_connect` | `spiral.connect` | Connect by saved profile or an ephemeral local/direct/SSH specification using a credential reference. |
+| `vc3d_spiral_disconnect` | `spiral.disconnect` | Disconnect VC3D; owned services or active work require explicit force. |
+| `vc3d_spiral_reconnect` | `spiral.reconnect` | Re-resolve the credential source and reconnect. |
+| `vc3d_spiral_get_configuration` | `spiral.configuration` | Read the service-advertised configuration catalog. |
+| `vc3d_spiral_get_dataset` | `spiral.dataset` | Read the resolved dataset and advertised checkpoint inventory. |
+| `vc3d_spiral_list_events` | `spiral.events` | Poll bounded structured events by controller-stable cursor. |
+| `vc3d_spiral_get_operation` | `spiral.operation_status` | Read one `spiral-op-*` lifecycle record. |
+| `vc3d_spiral_cancel_operation` | `spiral.operation_cancel` | Idempotently cancel an operation when cancellation can be guaranteed. |
+| `vc3d_spiral_rebuild` | `spiral.rebuild` | Confirm and rebuild with service defaults or an opaque request. |
+| `vc3d_spiral_run` | `spiral.run` | Run positive iterations with opaque influence, configuration, and inputs. |
+| `vc3d_spiral_stop` | `spiral.stop` | Request stop-after-iteration. |
+| `vc3d_spiral_export_preview` | `spiral.preview_export` | Export and cache the current preview artifact. |
+| `vc3d_spiral_save_checkpoint` | `spiral.checkpoint_save` | Save a named service-host checkpoint. |
+| `vc3d_spiral_download_checkpoint` | `spiral.checkpoint_download` | Atomically download a checkpoint to an absolute local path. |
+| `vc3d_spiral_load_checkpoint` | `spiral.checkpoint_load` | Load exactly one advertised host path or existing local checkpoint. |
+| `vc3d_spiral_upload_input` | `spiral.input_upload` | Upload a local patch, fiber, or PCL input under a safe id. |
+| `vc3d_spiral_remove_input` | `spiral.input_remove` | Remove an uncommitted ephemeral input. |
+| `vc3d_spiral_commit_inputs` | `spiral.inputs_commit` | Commit uploaded inputs to the resident fit. |
 | `vc3d_switch_workspace` | `workspace.switch` |
 | `vc3d_undo_wrap_annotation` | `wrap_annotation.undo` | Undo the same-wrap annotation (Ctrl+Z equivalent): clear the preview or undo the last committed collection. |
 | `vc3d_update_point` | `points.update_point` |

@@ -295,10 +295,10 @@ def check_rpc_describe(
         coverage = description.get("coverage", {})
         complete = (
             description.get("undocumented") == []
-            and coverage.get("described") == 133
-            and coverage.get("registered") == 133
+            and coverage.get("described") == 153
+            and coverage.get("registered") == 153
             and coverage.get("complete") is True
-            and len(snapshot["methods"]) == 133
+            and len(snapshot["methods"]) == 153
         )
         rendered = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
         if update_snapshot:

@@ -255,6 +255,24 @@ propagates.
 Only asynchronous tools expose `wait`; check the generated input schema to see
 whether a tool supports it.
 
+### Spiral workflow
+
+Spiral is exposed through one controller shared with VC3D's Spiral workspace.
+Start with `vc3d_spiral_status` and `vc3d_spiral_list_profiles`, connect with a
+saved `profile_id` or an ephemeral local/direct/SSH specification, then use
+the rebuild, run, preview, checkpoint, and input tools. Launch tools return a
+`spiral-op-*` id immediately; `wait=true` follows structured events for up to
+30 minutes and recovers missed notifications through cursor polling.
+Use `vc3d_switch_workspace(name="spiral")` before capturing the shared GUI
+state with `vc3d_screenshot`.
+
+Connection tools never accept raw API keys. Direct mode defaults to the
+`SPIRAL_API_KEY` environment variable; explicit environment credentials name
+an environment variable in `credential_ref`, file credentials name a local
+key file, SSH defaults to `ssh_auto`, and an owned local service generates a
+child-only ephemeral credential. Endpoint userinfo, queries, and fragments are
+rejected.
+
 ### Remote Open Data inference workflow
 
 Remote Open Data is a first-class lazy source. The manager cache stores

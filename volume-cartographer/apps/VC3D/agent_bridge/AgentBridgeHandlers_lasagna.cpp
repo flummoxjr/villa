@@ -990,6 +990,8 @@ QJsonObject AgentBridgeServer::handleWorkspaceSwitch(const QJsonValue& params)
         _window->switchToMainWorkspace();
     } else if (name == QLatin1String("lasagna")) {
         _window->switchToLasagnaWorkspace();
+    } else if (name == QLatin1String("spiral")) {
+        _window->switchToSpiralWorkspace();
     } else {
         _window->switchToFiberSliceWorkspace();
     }

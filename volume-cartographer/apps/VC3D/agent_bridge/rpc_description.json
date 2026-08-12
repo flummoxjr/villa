@@ -2716,7 +2716,7 @@
           "scale": {
             "default": 1,
             "exclusiveMinimum": 0,
-            "maximum": 3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
             "type": "number"
           },
           "segmentId": {
@@ -3481,36 +3481,36 @@
             "type": "integer"
           },
           "high": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           },
           "low": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           },
           "perVertex": {
             "type": "boolean"
           },
           "perVertexLimit": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           },
           "start": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           },
           "step": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           },
           "stop": {
-            "maximum": 3.4028234663852886E+38,
-            "minimum": -3.4028234663852886E+38,
+            "maximum": 3.4028234663852886e+38,
+            "minimum": -3.4028234663852886e+38,
             "type": "number"
           }
         },
@@ -3794,6 +3794,541 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      }
+    },
+    "spiral.checkpoint_download": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32007
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "localPath": "local_path"
+        },
+        "tool": "vc3d_spiral_download_checkpoint"
+      },
+      "params": {
+        "properties": {
+          "localPath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "localPath"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.checkpoint_load": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32007,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "allowRebuild": "allow_rebuild",
+          "hostPath": "host_path",
+          "localPath": "local_path"
+        },
+        "tool": "vc3d_spiral_load_checkpoint"
+      },
+      "params": {
+        "properties": {
+          "allowRebuild": {
+            "default": false,
+            "type": "boolean"
+          },
+          "hostPath": {
+            "type": "string"
+          },
+          "localPath": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "spiral.checkpoint_save": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_save_checkpoint"
+      },
+      "params": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.configuration": {
+      "errors": [
+        -32005
+      ],
+      "mcp": {
+        "tool": "vc3d_spiral_get_configuration"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.connect": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32007
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "cacheRoot": "cache_root",
+          "credentialRef": "credential_ref",
+          "credentialSource": "credential_source",
+          "datasetRoot": "dataset_root",
+          "localRootPrefix": "local_root_prefix",
+          "outputRoot": "output_root",
+          "profileId": "profile_id",
+          "remoteServicePort": "remote_service_port",
+          "sshDestination": "ssh_destination"
+        },
+        "tool": "vc3d_spiral_connect"
+      },
+      "params": {
+        "properties": {
+          "cacheRoot": {
+            "type": "string"
+          },
+          "credentialRef": {
+            "type": "string"
+          },
+          "credentialSource": {
+            "default": "default",
+            "enum": [
+              "default",
+              "environment",
+              "file",
+              "ssh_auto"
+            ],
+            "type": "string"
+          },
+          "datasetRoot": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "localRootPrefix": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "local",
+              "direct",
+              "ssh"
+            ],
+            "type": "string"
+          },
+          "outputRoot": {
+            "type": "string"
+          },
+          "profileId": {
+            "type": "string"
+          },
+          "remoteServicePort": {
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          },
+          "sshDestination": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "spiral.dataset": {
+      "errors": [
+        -32005
+      ],
+      "mcp": {
+        "tool": "vc3d_spiral_get_dataset"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.disconnect": {
+      "errors": [
+        -32602,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_disconnect"
+      },
+      "params": {
+        "properties": {
+          "force": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "spiral.events": {
+      "errors": [
+        -32602,
+        -32005
+      ],
+      "mcp": {
+        "tool": "vc3d_spiral_list_events"
+      },
+      "params": {
+        "properties": {
+          "cursor": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "spiral.input_remove": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32007,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "inputId": "input_id"
+        },
+        "tool": "vc3d_spiral_remove_input"
+      },
+      "params": {
+        "properties": {
+          "inputId": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "patch",
+              "fiber",
+              "pcl"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "inputId"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.input_upload": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32007
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "inputId": "input_id",
+          "localPath": "local_path"
+        },
+        "tool": "vc3d_spiral_upload_input"
+      },
+      "params": {
+        "properties": {
+          "inputId": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "patch",
+              "fiber",
+              "pcl"
+            ],
+            "type": "string"
+          },
+          "localPath": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "localPath",
+          "inputId"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.inputs_commit": {
+      "errors": [
+        -32004,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_commit_inputs"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.operation_cancel": {
+      "errors": [
+        -32602,
+        -32005,
+        -32007,
+        -32010
+      ],
+      "mcp": {
+        "paramRenames": {
+          "operationId": "operation_id"
+        },
+        "tool": "vc3d_spiral_cancel_operation"
+      },
+      "params": {
+        "properties": {
+          "operationId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationId"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.operation_status": {
+      "errors": [
+        -32602,
+        -32005,
+        -32007
+      ],
+      "mcp": {
+        "paramRenames": {
+          "operationId": "operation_id"
+        },
+        "tool": "vc3d_spiral_get_operation"
+      },
+      "params": {
+        "properties": {
+          "operationId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationId"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.preview_export": {
+      "errors": [
+        -32004,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_export_preview"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.profiles": {
+      "errors": [
+        -32005
+      ],
+      "mcp": {
+        "tool": "vc3d_spiral_list_profiles"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.rebuild": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_rebuild"
+      },
+      "params": {
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "defaults": {
+            "type": "boolean"
+          },
+          "request": {
+            "properties": {},
+            "type": "object"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.reconnect": {
+      "errors": [
+        -32004,
+        -32005,
+        -32007
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_reconnect"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.run": {
+      "errors": [
+        -32602,
+        -32004,
+        -32005
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "paramRenames": {
+          "influenceConfig": "influence_config",
+          "runConfig": "run_config"
+        },
+        "tool": "vc3d_spiral_run"
+      },
+      "params": {
+        "properties": {
+          "influenceConfig": {
+            "properties": {},
+            "type": "object"
+          },
+          "inputs": {
+            "properties": {},
+            "type": "object"
+          },
+          "iterations": {
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "runConfig": {
+            "properties": {},
+            "type": "object"
+          }
+        },
+        "required": [
+          "iterations"
+        ],
+        "type": "object"
+      }
+    },
+    "spiral.status": {
+      "errors": [
+        -32005
+      ],
+      "mcp": {
+        "tool": "vc3d_spiral_status"
+      },
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "spiral.stop": {
+      "errors": [
+        -32004,
+        -32005,
+        -32010
+      ],
+      "mcp": {
+        "extraParams": [
+          "wait"
+        ],
+        "tool": "vc3d_spiral_stop"
+      },
+      "params": {
+        "properties": {},
         "type": "object"
       }
     },
@@ -4395,6 +4930,7 @@
             "enum": [
               "main",
               "lasagna",
+              "spiral",
               "fiber_slice"
             ],
             "type": "string"

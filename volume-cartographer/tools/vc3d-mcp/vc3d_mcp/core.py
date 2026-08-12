@@ -282,3 +282,79 @@ async def _wait_for_manager_run(
         if loop.time() >= deadline:
             return {**initial_result, **status, "waitTimedOut": True}
         await asyncio.sleep(min(POLL_INTERVAL_S, deadline - loop.time()))
+
+
+async def _wait_for_spiral_operation(
+    operation_id: str,
+    wait: bool,
+    initial_result: dict[str, Any],
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Follow a Spiral controller operation without a lost-wakeup window.
+
+    Notification subscription is installed before the first status read.
+    Controller-cursor polling remains authoritative and recovers a bounded
+    client queue drop or bridge reconnect.
+    """
+    if not wait:
+        return initial_result
+
+    terminal = {"succeeded", "failed", "cancelled"}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + DEFAULT_WAIT_TIMEOUT_S
+    raw_start = initial_result.get("eventStartCursor", 0)
+    cursor = int(raw_start) if isinstance(raw_start, (int, float)) else 0
+    report_seq = 0
+    reporting = ctx is not None
+
+    async def forward(event: dict[str, Any]) -> None:
+        nonlocal cursor, report_seq, reporting
+        raw_cursor = event.get("cursor")
+        event_cursor = int(raw_cursor) if isinstance(raw_cursor, (int, float)) else 0
+        if event_cursor and event_cursor <= cursor:
+            return
+        if event_cursor:
+            cursor = event_cursor
+        report_seq += 1
+        if reporting:
+            reporting = await _report_progress(
+                ctx,
+                report_seq,
+                json.dumps(event, separators=(",", ":"), sort_keys=True),
+                PROGRESS_REPORT_TIMEOUT_S,
+            )
+
+    client = _get_client()
+    async with client.subscribe_spiral_events() as updates:
+        current = initial_result
+        while True:
+            current = await _call(
+                "spiral.operation_status", {"operationId": operation_id}
+            )
+            history = await _call(
+                "spiral.events", {"cursor": cursor, "limit": 200}
+            )
+            events = history.get("events") if isinstance(history, dict) else None
+            if isinstance(events, list):
+                for event in events:
+                    if isinstance(event, dict):
+                        await forward(event)
+            next_cursor = history.get("nextCursor") if isinstance(history, dict) else None
+            if isinstance(next_cursor, (int, float)):
+                cursor = max(cursor, int(next_cursor))
+
+            if current.get("state") in terminal:
+                return {**initial_result, **current}
+            if loop.time() >= deadline:
+                return {**initial_result, **current, "waitTimedOut": True}
+
+            next_status = min(loop.time() + POLL_INTERVAL_S, deadline)
+            while True:
+                remaining = next_status - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    event = await asyncio.wait_for(updates.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                await forward(event)

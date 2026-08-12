@@ -36,6 +36,7 @@ from vc3d_mcp.bridge_client import (
     BridgeClientConfig,
     BridgeError,
 )
+from vc3d_mcp.tools.spiral import vc3d_spiral_run
 from vc3d_mcp import core
 from vc3d_mcp.tools.lasagna import vc3d_lasagna_start_optimization
 from vc3d_mcp.tools.catalog_volume import (
@@ -125,6 +126,21 @@ class BridgeClientTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(queue.qsize(), 64)
             self.assertEqual(queue.get_nowait()["seq"], 7)
 
+    async def test_spiral_event_subscription_is_bounded(self) -> None:
+        await self.client.call("ping")
+        async with self.client.subscribe_spiral_events() as queue:
+            for cursor in range(1, 211):
+                message = {
+                    "jsonrpc": "2.0",
+                    "method": "spiral.event",
+                    "params": {"cursor": cursor, "kind": "progress"},
+                }
+                self.client._dispatch_line(
+                    self.client._conn, json.dumps(message).encode("utf-8")
+                )
+            self.assertEqual(queue.qsize(), 200)
+            self.assertEqual(queue.get_nowait()["cursor"], 11)
+
     async def test_resolve_socket_path_absolute_existing_path(self) -> None:
         self.assertEqual(BridgeClient.resolve_socket_path(self.socket_path), self.socket_path)
 
@@ -158,6 +174,33 @@ class ToolLayerTest(unittest.IsolatedAsyncioTestCase):
         result = await vc3d_ping()
         self.assertTrue(result["pong"])
         self.assertEqual(result["pid"], 4242)
+
+    async def test_spiral_wait_subscribes_before_status_and_deduplicates(self) -> None:
+        class Ctx:
+            def __init__(self) -> None:
+                self.messages: list[str] = []
+
+            async def report_progress(self, progress, total=None, message=None):
+                self.messages.append(message)
+
+        ctx = Ctx()
+        result = await vc3d_spiral_run(
+            iterations=2,
+            influence_config={"future": {"kept": True}},
+            run_config={"unknown_future_field": 17},
+            inputs={"future_input": [1, 2]},
+            wait=True,
+            ctx=ctx,
+        )
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(len(ctx.messages), 1)
+        launch = next(
+            request for request in self.fake_server.received_requests
+            if request["method"] == "spiral.run"
+        )
+        self.assertEqual(launch["params"]["runConfig"]["unknown_future_field"], 17)
+        self.assertEqual(launch["params"]["influenceConfig"]["future"], {"kept": True})
+        self.assertEqual(launch["params"]["inputs"]["future_input"], [1, 2])
 
     async def test_vc3d_screenshot_inline_returns_image(self) -> None:
         # No file_path -> the tool decodes the bridge's base64 PNG into a
