@@ -11,7 +11,9 @@ import re
 import socket
 import subprocess
 import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from typing import Any, Sequence
 
 from .catalog import VolumeRecord
@@ -21,7 +23,9 @@ from .snapshots import SnapshotRecord
 from .tmux import Tmux
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+TERMINAL_STATUSES = {"cancelled", "completed", "failed", "interrupted", "unknown"}
+STARTUP_GRACE_SECONDS = 15.0
 
 
 def utc_now() -> str:
@@ -45,6 +49,43 @@ def atomic_json(path: Path, value: Any) -> None:
             pass
 
 
+@contextmanager
+def run_state_lock(run_dir: Path, *, timeout: float = 5.0):
+    """Serialize runner lifecycle writes with cancellation requests.
+
+    The lock is a directory so acquisition is atomic and portable across the
+    POSIX and Windows runners.  It is only held around small JSON publications;
+    an ownerless directory older than 30 seconds is therefore safe to reclaim
+    after a crashed process.
+    """
+
+    lock_path = run_dir / ".state.lock"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            lock_path.mkdir()
+            break
+        except FileExistsError:
+            try:
+                stale = time.time() - lock_path.stat().st_mtime > 30.0
+            except FileNotFoundError:
+                continue
+            if stale:
+                try:
+                    lock_path.rmdir()
+                except (FileNotFoundError, OSError):
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out acquiring run state lock: {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        try:
+            lock_path.rmdir()
+        except FileNotFoundError:
+            pass
 def _json_default(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
@@ -105,10 +146,38 @@ def _checkpoint_config(snapshot: SnapshotRecord) -> dict[str, Any]:
 def _runtime_python(config: ManagerConfig) -> Path:
     venv = config.resolved_path("venv", required=True)
     assert venv is not None
-    python = venv / "bin" / "python"
-    if not python.is_file():
-        raise FileNotFoundError(f"configured venv Python does not exist: {python}")
-    return python
+    candidates = (
+        (venv / "Scripts" / "python.exe", venv / "Scripts" / "python"),
+        (venv / "bin" / "python",),
+    )
+    ordered = candidates[0] + candidates[1] if os.name == "nt" else candidates[1] + candidates[0]
+    for python in ordered:
+        if python.is_file():
+            return python
+    raise FileNotFoundError(
+        "configured venv Python does not exist; checked: " +
+        ", ".join(str(path) for path in ordered)
+    )
+
+
+def _start_detached(run_dir: Path, python: Path) -> int:
+    command = [str(python), "-m", "lasagna.manager.runner", str(run_dir)]
+    kwargs: dict[str, Any] = {
+        "cwd": run_dir,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    process = subprocess.Popen(command, **kwargs)
+    return process.pid
 
 
 def _runtime_info(python: Path) -> dict[str, Any]:
@@ -226,8 +295,12 @@ def launch_inference(
     extra_args: Sequence[str] = (),
     legacy_config: str | Path | None = None,
     prefetch: bool = True,
+    source_mode: str | None = None,
+    bbox_xyzxyz: tuple[int, int, int, int, int, int] | None = None,
     download_workers: int = 64,
     remote_inventory: bool = True,
+    download_order: str = "z",
+    launcher: str = "tmux",
     tmux: Tmux | None = None,
     now: datetime | None = None,
 ) -> Path:
@@ -235,6 +308,18 @@ def launch_inference(
         raise ValueError(f"unsupported inference backend: {snapshot.backend}")
     if snapshot.backend == "lasagna" and legacy_config is not None:
         raise ValueError("--legacy-config applies only to Fiber checkpoints")
+    if source_mode is None:
+        source_mode = "full_prefetch" if prefetch else "on_demand"
+    if source_mode not in {"on_demand", "region_prefetch", "full_prefetch"}:
+        raise ValueError(
+            "source_mode must be one of: on_demand, region_prefetch, full_prefetch"
+        )
+    if source_mode == "region_prefetch" and bbox_xyzxyz is None:
+        raise ValueError("region_prefetch requires bbox_xyzxyz")
+    if source_mode != "region_prefetch" and bbox_xyzxyz is not None:
+        raise ValueError("bbox_xyzxyz is only valid with region_prefetch")
+    if launcher not in {"tmux", "detached"}:
+        raise ValueError("launcher must be 'tmux' or 'detached'")
     output_root = config.resolved_path("output_dir", required=True)
     assert output_root is not None
     python = _runtime_python(config)
@@ -254,7 +339,7 @@ def launch_inference(
         if not isinstance(runtime_config, dict):
             raise ValueError(f"legacy Fiber config must contain a JSON object: {legacy_path}")
         runtime_config_source = "legacy-file"
-    client = tmux or Tmux()
+    client = (tmux or Tmux()) if launcher == "tmux" else None
     output_root.mkdir(parents=True, exist_ok=True)
     for _attempt in range(10):
         run_uuid = str(uuid.uuid4())
@@ -264,7 +349,7 @@ def launch_inference(
         )
         session = "las-" + _slug(run_name, 70)
         run_dir = output_root / run_name
-        if client.has_session(session):
+        if client is not None and client.has_session(session):
             continue
         try:
             run_dir.mkdir(exist_ok=False)
@@ -289,6 +374,9 @@ def launch_inference(
             "origins": list(volume.origins),
             "data_entry": volume.raw,
             "requested_group": int(scale),
+            "source_mode": source_mode,
+            "bbox_xyzxyz": list(bbox_xyzxyz) if bbox_xyzxyz is not None else None,
+            "coordinate": volume.coordinate_identity(scale),
         },
         "catalog": {
             "sha256": volume.catalog_sha256,
@@ -299,13 +387,16 @@ def launch_inference(
         "manager": {"version": "0.1"},
     }
     generated_args: tuple[str, ...] = ()
-    if not prefetch:
+    needs_backend_download = source_mode != "full_prefetch"
+    if needs_backend_download:
         if not volume.s3_url:
             raise ValueError(f"volume {volume.selector!r} has no supported S3 origin")
         from lasagna.scripts.download_omezarr import initialize_download_source
 
         initialize_download_source(
-            str(volume_cache_root(config, volume)), volume.s3_url, True,
+            str(volume_cache_root(config, volume)),
+            volume.source_locator or volume.s3_url,
+            True,
         )
         generated_args = ("--download-workers", str(int(download_workers)))
     if snapshot.backend == "fiber3d":
@@ -313,7 +404,7 @@ def launch_inference(
         command, manifest = build_fiber_command(
             config, snapshot, volume, scale, run_dir,
             extra_args=backend_args, provenance_context=provenance_context,
-            legacy_config=legacy_config, no_download=prefetch,
+            legacy_config=legacy_config, no_download=not needs_backend_download,
         )
         artifact_kind = "fiber3d-prediction"
     else:
@@ -321,11 +412,12 @@ def launch_inference(
         command, manifest = build_lasagna_command(
             config, snapshot, volume, scale, run_dir,
             extra_args=backend_args, provenance_context=provenance_context,
-            no_download=prefetch,
+            no_download=not needs_backend_download,
         )
         artifact_kind = "lasagna"
     record = {
         "schema_version": SCHEMA_VERSION,
+        "kind": "inference",
         "run_uuid": run_uuid,
         "run_name": run_name,
         "backend": snapshot.backend,
@@ -346,6 +438,9 @@ def launch_inference(
         "source": {
             "volume": {**asdict(volume), "selector": volume.selector},
             "scale": scale,
+            "mode": source_mode,
+            "bbox_xyzxyz": list(bbox_xyzxyz) if bbox_xyzxyz is not None else None,
+            "coordinate": volume.coordinate_identity(scale),
             "local_path": str(volume_cache_root(config, volume) / str(scale)),
         },
         "snapshot": asdict(snapshot),
@@ -358,7 +453,7 @@ def launch_inference(
             "provenance": "artifacts/inference.json", "inventory": [],
         },
         "lifecycle": {
-            "prefetch": "pending" if prefetch else "skipped",
+            "prefetch": "pending" if source_mode != "on_demand" else "skipped",
             "inference": "created", "staging_upload": "not_started",
             "atlas_ingest": "not_started", "atlas_publication": "not_started",
         },
@@ -366,38 +461,299 @@ def launch_inference(
             "started_at": None, "ended_at": None, "error": None,
         },
     }
+    if launcher == "detached":
+        record.update(
+            launcher="detached",
+            tmux_session=None,
+            runner_pid=None,
+            runner_process_start_time=None,
+        )
     prefetch_request = None
-    if prefetch:
+    if source_mode != "on_demand":
         prefetch_request = build_prefetch_request(
             volume, volume_cache_root(config, volume), scale,
             workers=download_workers, remote_inventory=remote_inventory,
+            bbox_xyzxyz=bbox_xyzxyz, order=download_order,
+            min_free_gib=config.cache_min_free_gib,
         )
     command_record = {
-        "schema_version": 1,
+        "schema_version": 2,
         "original_argv": list(original_argv),
         "resolved_argv": command,
         "display": " ".join(__import__("shlex").quote(value) for value in command),
         "cwd": str(run_dir),
-        "venv_activation": f"source {config.resolved_path('venv', required=True)}/bin/activate",
+        "environment": {},
         "prefetch": prefetch_request,
     }
-    atomic_json(run_dir / "metadata.json", record)
-    atomic_json(run_dir / "command.json", command_record)
-    wrapper = [str(python), "-m", "lasagna.manager.runner", str(run_dir)]
+    with run_state_lock(run_dir):
+        # Publish metadata last so a run never becomes discoverable before its
+        # immutable command envelope is durable.
+        atomic_json(run_dir / "command.json", command_record)
+        atomic_json(run_dir / "metadata.json", record)
     try:
-        window_name = _slug(f"inf-{volume.sample_id}-{run_uuid[:4]}", 24)
-        record["tmux_window_name"] = window_name
-        record["tmux_window_id"] = client.create(
-            session, window_name, wrapper, run_uuid=run_uuid,
-        )
-        atomic_json(run_dir / "metadata.json", record)
+        if client is not None:
+            wrapper = [str(python), "-m", "lasagna.manager.runner", str(run_dir)]
+            window_name = _slug(f"inf-{volume.sample_id}-{run_uuid[:4]}", 24)
+            window_id = client.create(
+                session, window_name, wrapper, run_uuid=run_uuid,
+            )
+            with run_state_lock(run_dir):
+                try:
+                    current = json.loads(
+                        (run_dir / "metadata.json").read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError):
+                    current = record
+                if not isinstance(current, dict):
+                    current = record
+                # The runner or cancel_run may have advanced lifecycle state
+                # while tmux created the window. Publish only the presentation
+                # identity; never roll that newer state back to ``created``.
+                current["tmux_window_name"] = window_name
+                current["tmux_window_id"] = window_id
+                atomic_json(run_dir / "metadata.json", current)
+        else:
+            # The runner publishes its own PID and creation identity before it
+            # changes lifecycle state. Writing our pre-launch record after
+            # Popen returns races that update and can roll a live run back to
+            # ``created``. Immediate status remains safe via startup grace.
+            _start_detached(run_dir, python)
     except Exception:
-        record["status"] = "failed"
-        record["lifecycle"]["inference"] = "failed"
-        record["ended_at"] = utc_now()
-        atomic_json(run_dir / "metadata.json", record)
+        with run_state_lock(run_dir):
+            try:
+                current = json.loads(
+                    (run_dir / "metadata.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                current = record
+            if not isinstance(current, dict):
+                current = record
+            marker = run_dir / "cancel.json"
+            if marker.is_file() or current.get("status") in {
+                "cancel_requested", "cancelled",
+            }:
+                current["status"] = "cancelled"
+                current["ended_at"] = current.get("ended_at") or utc_now()
+                current["exit_code"] = 130
+                current.setdefault("lifecycle", {})["inference"] = "cancelled"
+            elif current.get("status") == "created":
+                current["status"] = "failed"
+                current.setdefault("lifecycle", {})["inference"] = "failed"
+                current["ended_at"] = utc_now()
+            atomic_json(run_dir / "metadata.json", current)
         raise
     return run_dir
+
+
+def _reserve_run_dir(config: ManagerConfig, label: str) -> tuple[Path, str, str]:
+    output_root = config.resolved_path("output_dir", required=True)
+    assert output_root is not None
+    output_root.mkdir(parents=True, exist_ok=True)
+    for _attempt in range(20):
+        run_uuid = str(uuid.uuid4())
+        run_name = _slug(f"{label}-{run_uuid[:8]}", 120)
+        run_dir = output_root / run_name
+        try:
+            run_dir.mkdir(exist_ok=False)
+            return run_dir, run_uuid, run_name
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not reserve a unique managed run directory")
+
+
+def _launch_detached_record(
+    run_dir: Path,
+    record: dict[str, Any],
+    command_record: dict[str, Any],
+    python: Path,
+) -> Path:
+    record.update(
+        launcher="detached",
+        runner_pid=None,
+        runner_process_start_time=None,
+        tmux_session=None,
+        tmux_window_id=None,
+    )
+    with run_state_lock(run_dir):
+        atomic_json(run_dir / "metadata.json", record)
+        atomic_json(run_dir / "command.json", command_record)
+    try:
+        # See launch_inference: the child owns publication of its process
+        # identity, avoiding a stale parent write after the process starts.
+        _start_detached(run_dir, python)
+    except Exception:
+        record.update(status="failed", ended_at=utc_now())
+        with run_state_lock(run_dir):
+            current = {}
+            try:
+                current = json.loads(
+                    (run_dir / "metadata.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                pass
+            if isinstance(current, dict) and current.get("status") in {
+                "cancel_requested", "cancelled",
+            }:
+                record["status"] = "cancelled"
+                record["cancel_requested_at"] = current.get(
+                    "cancel_requested_at", utc_now(),
+                )
+            atomic_json(run_dir / "metadata.json", record)
+        raise
+    return run_dir
+
+
+def launch_prefetch(
+    config: ManagerConfig,
+    volume: VolumeRecord,
+    scale: int,
+    *,
+    bbox_xyzxyz: tuple[int, int, int, int, int, int] | None = None,
+    workers: int = 64,
+    remote_inventory: bool = True,
+    order: str = "z",
+) -> Path:
+    python = _runtime_python(config)
+    run_dir, run_uuid, run_name = _reserve_run_dir(
+        config, f"prefetch-{volume.sample_id}-{volume.volume_id}-sd{scale}"
+    )
+    request = build_prefetch_request(
+        volume,
+        volume_cache_root(config, volume),
+        scale,
+        workers=workers,
+        remote_inventory=remote_inventory,
+        bbox_xyzxyz=bbox_xyzxyz,
+        order=order,
+        min_free_gib=config.cache_min_free_gib,
+    )
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "run_uuid": run_uuid,
+        "run_name": run_name,
+        "kind": "prefetch",
+        "backend": None,
+        "artifact_kind": None,
+        "status": "created",
+        "created_at": utc_now(),
+        "started_at": None,
+        "ended_at": None,
+        "exit_code": None,
+        "pid": None,
+        "process_start_time": None,
+        "private": {"hostname": socket.gethostname(), "user": getpass.getuser()},
+        "manager": {"version": "0.2", **_git_revision(Path(__file__).resolve().parents[2])},
+        "runtime": _runtime_info(python),
+        "source": {
+            "volume": {**asdict(volume), "selector": volume.selector},
+            "scale": scale,
+            "mode": "region_prefetch" if bbox_xyzxyz is not None else "full_prefetch",
+            "bbox_xyzxyz": list(bbox_xyzxyz) if bbox_xyzxyz is not None else None,
+            "coordinate": volume.coordinate_identity(scale),
+            "local_path": str(volume_cache_root(config, volume) / str(scale)),
+        },
+        "command_path": "command.json",
+        "log_path": "run.log",
+        "artifacts": {"root": "artifacts", "inventory": []},
+        "lifecycle": {"prefetch": "created"},
+        "prefetch": {"started_at": None, "ended_at": None, "error": None},
+        "progress": {"phase": "created", "state": "created"},
+    }
+    command_record = {
+        "schema_version": 2,
+        "resolved_argv": [],
+        "environment": {},
+        "cwd": str(run_dir),
+        "prefetch": request,
+    }
+    return _launch_detached_record(run_dir, record, command_record, python)
+
+
+def launch_training(
+    config: ManagerConfig,
+    backend: str,
+    training_config: str | Path,
+    *,
+    resume: str | Path | None = None,
+    device_ids: Sequence[str] = (),
+    processes: int = 1,
+    extra_args: Sequence[str] = (),
+) -> Path:
+    if backend not in {"fiber3d", "lasagna"}:
+        raise ValueError("training backend must be 'fiber3d' or 'lasagna'")
+    if processes < 1:
+        raise ValueError("training processes must be at least 1")
+    config_path = Path(training_config).expanduser().resolve()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"training config does not exist: {config_path}")
+    resume_path = Path(resume).expanduser().resolve() if resume is not None else None
+    if resume_path is not None and not resume_path.is_file():
+        raise FileNotFoundError(f"resume checkpoint does not exist: {resume_path}")
+    python = _runtime_python(config)
+    run_dir, run_uuid, run_name = _reserve_run_dir(config, f"train-{backend}")
+    module = (
+        "vesuvius.neural_tracing.fiber_trace_3d.train"
+        if backend == "fiber3d" else "train_tifxyz"
+    )
+    module_args = (
+        [str(config_path)] if backend == "fiber3d"
+        else ["--config", str(config_path)]
+    )
+    if resume_path is not None:
+        module_args += ["--resume" if backend == "fiber3d" else "--weights", str(resume_path)]
+    if processes == 1:
+        command = [str(python), "-m", module, *module_args, *extra_args]
+    else:
+        command = [
+            str(python), "-m", "torch.distributed.run",
+            "--nproc_per_node", str(processes), "-m", module,
+            *module_args, *extra_args,
+        ]
+    environment = {}
+    if device_ids:
+        environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(value) for value in device_ids)
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "run_uuid": run_uuid,
+        "run_name": run_name,
+        "kind": "training",
+        "backend": backend,
+        "artifact_kind": "training-snapshots",
+        "status": "created",
+        "created_at": utc_now(),
+        "started_at": None,
+        "ended_at": None,
+        "exit_code": None,
+        "pid": None,
+        "process_start_time": None,
+        "private": {"hostname": socket.gethostname(), "user": getpass.getuser()},
+        "manager": {"version": "0.2", **_git_revision(Path(__file__).resolve().parents[2])},
+        "runtime": _runtime_info(python),
+        "environment": environment,
+        "training": {
+            "config_path": str(config_path),
+            "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
+            "resume_path": str(resume_path) if resume_path is not None else None,
+            "resume_sha256": (
+                hashlib.sha256(resume_path.read_bytes()).hexdigest()
+                if resume_path is not None else None
+            ),
+            "processes": processes,
+        },
+        "command_path": "command.json",
+        "log_path": "run.log",
+        "artifacts": {"root": "artifacts", "inventory": []},
+        "lifecycle": {"training": "created"},
+        "progress": {"phase": "created", "state": "created"},
+    }
+    command_record = {
+        "schema_version": 2,
+        "resolved_argv": command,
+        "environment": environment,
+        "cwd": str(run_dir),
+        "prefetch": None,
+    }
+    return _launch_detached_record(run_dir, record, command_record, python)
 
 
 def read_runs(config: ManagerConfig) -> list[tuple[Path, dict[str, Any]]]:
@@ -416,43 +772,95 @@ def read_runs(config: ManagerConfig) -> list[tuple[Path, dict[str, Any]]]:
     return sorted(records, key=lambda item: (item[1].get("created_at", ""), item[0].name), reverse=True)
 
 
-def _process_matches(record: dict[str, Any]) -> bool:
-    pid = record.get("pid")
+def _pid_matches(record: dict[str, Any], pid_field: str, identity_field: str) -> bool:
+    pid = record.get(pid_field)
     if not isinstance(pid, int) or pid <= 0:
         return False
-    expected = record.get("process_start_time")
+    expected = record.get(identity_field)
     try:
-        os.kill(pid, 0)
-    except (OSError, ProcessLookupError):
+        import psutil
+        process = psutil.Process(pid)
+        if not process.is_running():
+            return False
+        actual = f"{process.create_time():.6f}"
+        return expected is None or str(expected) == actual
+    except ImportError:
+        try:
+            os.kill(pid, 0)
+        except (OSError, ProcessLookupError):
+            return False
+        if expected is None:
+            return True
+        try:
+            actual = Path(f"/proc/{pid}/stat").read_text().split()[21]
+        except (OSError, IndexError):
+            return True
+        return str(actual) == str(expected)
+    except Exception:
         return False
-    if expected is None:
-        return True
+
+
+def _process_matches(record: dict[str, Any]) -> bool:
+    return _pid_matches(record, "pid", "process_start_time") or _pid_matches(
+        record, "runner_pid", "runner_process_start_time"
+    )
+
+
+def _within_startup_grace(record: dict[str, Any]) -> bool:
+    if record.get("status") != "created":
+        return False
+    value = record.get("created_at")
+    if not isinstance(value, str):
+        return False
     try:
-        actual = Path(f"/proc/{pid}/stat").read_text().split()[21]
-    except (OSError, IndexError):
-        return True
-    return actual == expected
+        created = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - created).total_seconds() < STARTUP_GRACE_SECONDS
 
 
 def reconcile_runs(config: ManagerConfig, tmux: Tmux | None = None) -> list[tuple[Path, dict[str, Any]]]:
-    client = tmux or Tmux()
+    client = tmux if tmux is not None else (
+        Tmux() if os.name != "nt" and __import__("shutil").which("tmux") else None
+    )
     records = read_runs(config)
     for run_dir, record in records:
-        if record.get("status") not in {"created", "running"}:
+        if record.get("status") not in {"created", "running", "cancel_requested"}:
             continue
         session = str(record.get("tmux_session") or "")
         window_id = str(record.get("tmux_window_id") or "")
         if (
-            (window_id and client.window_matches(window_id, str(record.get("run_uuid") or "")))
-            or (session and client.has_session(session))
+            (window_id and client is not None and client.window_matches(window_id, str(record.get("run_uuid") or "")))
+            or (session and client is not None and client.has_session(session))
             or _process_matches(record)
         ):
             continue
-        status = "interrupted" if record.get("status") == "running" else "unknown"
-        record["status"] = status
-        record["ended_at"] = utc_now()
-        record.setdefault("lifecycle", {})["inference"] = status
-        atomic_json(run_dir / "metadata.json", record)
+        if _within_startup_grace(record):
+            continue
+        with run_state_lock(run_dir):
+            try:
+                latest = json.loads(
+                    (run_dir / "metadata.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                latest = record
+            if isinstance(latest, dict):
+                record = latest
+            if record.get("status") not in {
+                "created", "running", "cancel_requested",
+            }:
+                continue
+            previous = record.get("status")
+            status = (
+                "cancelled" if previous == "cancel_requested"
+                else "interrupted" if previous == "running"
+                else "unknown"
+            )
+            record["status"] = status
+            record["ended_at"] = utc_now()
+            kind = str(record.get("kind") or "inference")
+            record.setdefault("lifecycle", {})[kind] = status
+            atomic_json(run_dir / "metadata.json", record)
     return read_runs(config)
 
 
@@ -467,3 +875,74 @@ def resolve_run(config: ManagerConfig, selector: str) -> tuple[Path, dict[str, A
     if not matches:
         raise ValueError(f"no run matches {selector!r}")
     raise ValueError(f"ambiguous run selector {selector!r}; matches: " + ", ".join(item[0].name for item in matches))
+
+
+def run_payload(
+    run_dir: Path,
+    record: dict[str, Any],
+    *,
+    tail_lines: int = 0,
+) -> dict[str, Any]:
+    if tail_lines < 0 or tail_lines > 200:
+        raise ValueError("tail_lines must be between 0 and 200")
+    payload = dict(record)
+    payload["run_dir"] = str(run_dir)
+    payload["run_id"] = str(record.get("run_uuid") or run_dir.name)
+    if tail_lines:
+        log_path = run_dir / str(record.get("log_path") or "run.log")
+        try:
+            payload["log_tail"] = log_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()[-tail_lines:]
+        except FileNotFoundError:
+            payload["log_tail"] = []
+    return payload
+
+
+def cancel_run(config: ManagerConfig, selector: str) -> dict[str, Any]:
+    run_dir, record = resolve_run(config, selector)
+    with run_state_lock(run_dir):
+        try:
+            latest = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            latest = record
+        if isinstance(latest, dict):
+            record = latest
+        if record.get("status") in TERMINAL_STATUSES:
+            return run_payload(run_dir, record)
+        requested_at = str(record.get("cancel_requested_at") or utc_now())
+        # Publish cancel_requested before the marker and before signalling.
+        # Runner writes use the same lock, so a request linearizes either
+        # before terminal publication (cancelled) or after it (idempotent).
+        record["status"] = "cancel_requested"
+        record["cancel_requested_at"] = requested_at
+        atomic_json(run_dir / "metadata.json", record)
+        atomic_json(run_dir / "cancel.json", {
+            "schema_version": 1,
+            "run_uuid": record.get("run_uuid"),
+            "requested_at": requested_at,
+        })
+    pid = record.get("pid") or record.get("runner_pid")
+    if isinstance(pid, int) and pid > 0:
+        try:
+            import psutil
+            process = psutil.Process(pid)
+            expected = record.get("process_start_time") or record.get(
+                "runner_process_start_time"
+            )
+            if expected is None or f"{process.create_time():.6f}" == str(expected):
+                descendants = process.children(recursive=True)
+                for child in descendants:
+                    child.terminate()
+                process.terminate()
+                _gone, alive = psutil.wait_procs([*descendants, process], timeout=3.0)
+                for item in alive:
+                    item.kill()
+        except ImportError:
+            try:
+                os.kill(pid, __import__("signal").SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+        except Exception:
+            pass
+    return run_payload(run_dir, record)

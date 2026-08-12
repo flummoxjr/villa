@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import lasagna.manager.cli as manager_cli
+import lasagna.manager.runner as manager_runner
 from lasagna.manager import catalog
 from lasagna.manager.catalog import CatalogCache, get_catalog, index_volumes, resolve_volume
 from lasagna.manager.cli import (
@@ -25,7 +26,10 @@ from lasagna.manager.prefetch import (
     volume_cache_root,
 )
 from lasagna.manager.runner import main as runner_main
-from lasagna.manager.runs import atomic_json, launch_inference, read_runs, reconcile_runs
+from lasagna.manager.runs import (
+    _launch_detached_record, atomic_json, cancel_run, launch_inference,
+    launch_training, read_runs, reconcile_runs,
+)
 from lasagna.manager.snapshots import discover_snapshot_paths, index_snapshots, resolve_snapshot
 from lasagna.manager.tmux import Tmux
 
@@ -716,6 +720,55 @@ def test_launch_writes_backend_neutral_record_and_argv(tmp_path):
     assert fake.created[0][1] == metadata["tmux_window_name"]
 
 
+def test_tmux_window_publication_never_overwrites_accepted_cancellation(tmp_path):
+    config, snapshot = _snapshot_and_config(tmp_path)
+    volume = index_volumes(
+        CatalogCache(sample_catalog(), {"sha256": "digest"})
+    )[0]
+
+    class CancellingTmux(FakeTmux):
+        def create(self, session, window, argv, *, run_uuid):
+            cancel_run(config, run_uuid)
+            return super().create(
+                session, window, argv, run_uuid=run_uuid,
+            )
+
+    run_dir = launch_inference(
+        config, snapshot, volume, 1, original_argv=["inference", "run"],
+        tmux=CancellingTmux(),
+    )
+    metadata = json.loads((run_dir / "metadata.json").read_text())
+    assert metadata["status"] == "cancel_requested"
+    assert metadata["cancel_requested_at"]
+    assert metadata["tmux_window_id"] == "@99"
+    assert (run_dir / "cancel.json").is_file()
+
+
+def test_tmux_launch_failure_cannot_overwrite_accepted_cancellation(tmp_path):
+    config, snapshot = _snapshot_and_config(tmp_path)
+    volume = index_volumes(
+        CatalogCache(sample_catalog(), {"sha256": "digest"})
+    )[0]
+
+    class FailingCancellingTmux(FakeTmux):
+        def create(self, _session, _window, _argv, *, run_uuid):
+            cancel_run(config, run_uuid)
+            raise RuntimeError("injected tmux failure")
+
+    with pytest.raises(RuntimeError, match="injected tmux failure"):
+        launch_inference(
+            config, snapshot, volume, 1,
+            original_argv=["inference", "run"],
+            tmux=FailingCancellingTmux(),
+        )
+    run_dir, metadata = read_runs(config)[0]
+    assert metadata["status"] == "cancelled"
+    assert metadata["lifecycle"]["inference"] == "cancelled"
+    assert metadata["cancel_requested_at"]
+    assert metadata["exit_code"] == 130
+    assert (run_dir / "cancel.json").is_file()
+
+
 def test_run_config_params_precede_explicit_backend_overrides(tmp_path):
     config, snapshot = _snapshot_and_config(tmp_path)
     config = replace(config, params=("--tile-size", "512", "--devices", "all"))
@@ -854,6 +907,334 @@ def test_reconcile_marks_dead_running_record_interrupted(tmp_path):
     assert reconciled[0][1]["status"] == "interrupted"
     assert reconciled[0][1]["lifecycle"]["inference"] == "interrupted"
 
+
+def test_reconcile_preserves_recent_created_run_and_finalizes_cancel(tmp_path):
+    config = configured(tmp_path)
+    created_dir = Path(config.output_dir) / "starting"
+    atomic_json(created_dir / "metadata.json", {
+        "run_name": "starting", "run_uuid": "starting-uuid", "status": "created",
+        "lifecycle": {"inference": "created"}, "created_at": __import__(
+            "datetime"
+        ).datetime.now(__import__("datetime").timezone.utc).isoformat().replace("+00:00", "Z"),
+    })
+    assert reconcile_runs(config, FakeTmux())[0][1]["status"] == "created"
+
+    cancelled_dir = Path(config.output_dir) / "cancelled"
+    atomic_json(cancelled_dir / "metadata.json", {
+        "run_name": "cancelled", "run_uuid": "cancelled-uuid",
+        "status": "cancel_requested", "lifecycle": {"inference": "running"},
+        "created_at": "2026-01-01T00:00:00Z",
+    })
+    records = reconcile_runs(config, FakeTmux())
+    cancelled = next(record for path, record in records if path == cancelled_dir)
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["lifecycle"]["inference"] == "cancelled"
+
+
+def test_detached_runner_does_not_wait_for_parent_pid_publication(tmp_path, monkeypatch):
+    run_dir = tmp_path / "detached-no-tmux-delay"
+    atomic_json(run_dir / "metadata.json", {
+        "launcher": "detached", "runner_pid": None, "tmux_window_id": None,
+        "status": "created", "lifecycle": {"prefetch": "pending"},
+        "started_at": None, "ended_at": None,
+    })
+    atomic_json(run_dir / "command.json", {"resolved_argv": [], "prefetch": None})
+    sleeps = []
+    monkeypatch.setattr("lasagna.manager.runner.time.sleep", sleeps.append)
+    assert runner_main([str(run_dir)]) == 0
+    assert sleeps == []
+    completed = json.loads((run_dir / "metadata.json").read_text())
+    assert completed["runner_pid"] > 0
+    assert completed["runner_process_start_time"] is not None
+    assert completed.get("pid") is None
+    assert completed.get("process_start_time") is None
+
+
+def test_detached_launch_never_overwrites_state_published_by_runner(tmp_path, monkeypatch):
+    run_dir = tmp_path / "detached-publication-race"
+    run_dir.mkdir()
+    record = {
+        "status": "created", "created_at": "2026-01-01T00:00:00Z",
+        "lifecycle": {"training": "created"}, "kind": "training",
+    }
+
+    def fake_start(started_dir, _python):
+        running = json.loads((started_dir / "metadata.json").read_text())
+        running.update(
+            status="running", runner_pid=4242,
+            runner_process_start_time="runner-identity",
+        )
+        atomic_json(started_dir / "metadata.json", running)
+        return 4242
+
+    monkeypatch.setattr("lasagna.manager.runs._start_detached", fake_start)
+    _launch_detached_record(
+        run_dir, record,
+        {"resolved_argv": [], "environment": {}, "prefetch": None},
+        Path(sys.executable),
+    )
+    published = json.loads((run_dir / "metadata.json").read_text())
+    assert published["status"] == "running"
+    assert published["runner_pid"] == 4242
+    assert published["runner_process_start_time"] == "runner-identity"
+
+
+def test_cancel_arriving_after_startup_check_never_launches_backend(
+    tmp_path, monkeypatch,
+):
+    run_dir = tmp_path / "outputs" / "cancel-before-backend"
+    atomic_json(run_dir / "metadata.json", {
+        "run_uuid": "cancel-race", "run_name": "cancel-before-backend",
+        "kind": "training", "launcher": "detached", "status": "created",
+        "created_at": "2026-01-01T00:00:00Z",
+        "lifecycle": {"training": "created"},
+        "started_at": None, "ended_at": None,
+    })
+    atomic_json(run_dir / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "environment": {}, "prefetch": None,
+    })
+    real_atomic_json = manager_runner.atomic_json
+    injected = False
+
+    def inject_cancel(path, value):
+        nonlocal injected
+        real_atomic_json(path, value)
+        if (
+            path == run_dir / "metadata.json"
+            and value.get("status") == "running"
+            and not injected
+        ):
+            injected = True
+            requested = dict(value)
+            requested.update(
+                status="cancel_requested",
+                cancel_requested_at="2026-08-13T00:00:00Z",
+            )
+            real_atomic_json(path, requested)
+            real_atomic_json(run_dir / "cancel.json", {
+                "schema_version": 1, "run_uuid": "cancel-race",
+                "requested_at": requested["cancel_requested_at"],
+            })
+
+    monkeypatch.setattr(manager_runner, "atomic_json", inject_cancel)
+    monkeypatch.setattr(
+        manager_runner.subprocess, "Popen",
+        lambda *_args, **_kwargs: pytest.fail("backend Popen ran after cancellation"),
+    )
+    assert runner_main([str(run_dir)]) == 130
+    result = json.loads((run_dir / "metadata.json").read_text())
+    assert result["status"] == "cancelled"
+    assert result["lifecycle"]["training"] == "cancelled"
+    assert result["cancel_requested_at"] == "2026-08-13T00:00:00Z"
+
+
+def test_cancel_arriving_during_popen_stops_child_before_pid_publication(
+    tmp_path, monkeypatch,
+):
+    run_dir = tmp_path / "outputs" / "cancel-during-popen"
+    atomic_json(run_dir / "metadata.json", {
+        "run_uuid": "cancel-popen-race", "run_name": "cancel-during-popen",
+        "kind": "inference", "launcher": "detached", "status": "created",
+        "created_at": "2026-01-01T00:00:00Z",
+        "lifecycle": {"inference": "created"},
+        "started_at": None, "ended_at": None,
+    })
+    atomic_json(run_dir / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "environment": {}, "prefetch": None,
+    })
+
+    class FakeChild:
+        pid = 4242
+
+    child = FakeChild()
+
+    def cancel_while_spawning(*_args, **_kwargs):
+        requested = json.loads((run_dir / "metadata.json").read_text())
+        requested.update(
+            status="cancel_requested",
+            cancel_requested_at="2026-08-13T00:00:01Z",
+        )
+        atomic_json(run_dir / "metadata.json", requested)
+        atomic_json(run_dir / "cancel.json", {
+            "schema_version": 1, "run_uuid": "cancel-popen-race",
+            "requested_at": requested["cancel_requested_at"],
+        })
+        return child
+
+    stopped = []
+    monkeypatch.setattr(manager_runner.subprocess, "Popen", cancel_while_spawning)
+    monkeypatch.setattr(manager_runner, "_stop_child", stopped.append)
+    assert runner_main([str(run_dir)]) == 130
+    assert stopped == [child]
+    result = json.loads((run_dir / "metadata.json").read_text())
+    assert result["status"] == "cancelled"
+    assert result["lifecycle"]["inference"] == "cancelled"
+    assert result["cancel_requested_at"] == "2026-08-13T00:00:01Z"
+    assert result.get("pid") is None
+    assert result.get("process_start_time") is None
+
+
+def test_prefetch_progress_cannot_erase_durable_cancellation(tmp_path, monkeypatch):
+    run_dir = tmp_path / "outputs" / "cancel-during-prefetch-progress"
+    requested_at = "2026-08-13T00:00:02Z"
+    atomic_json(run_dir / "metadata.json", {
+        "run_uuid": "cancel-prefetch-progress", "status": "created",
+        "kind": "inference", "lifecycle": {"prefetch": "pending", "inference": "created"},
+        "started_at": None, "ended_at": None,
+    })
+    atomic_json(run_dir / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "prefetch": {"version": 1},
+    })
+
+    def cancel_then_report(_request, *, progress, **_kwargs):
+        current = json.loads((run_dir / "metadata.json").read_text())
+        current.update(status="cancel_requested", cancel_requested_at=requested_at)
+        atomic_json(run_dir / "metadata.json", current)
+        atomic_json(run_dir / "cancel.json", {
+            "schema_version": 1, "run_uuid": current["run_uuid"],
+            "requested_at": requested_at,
+        })
+        progress({"phase": "download", "objectsDownloaded": 7})
+
+    monkeypatch.setattr(manager_runner, "execute_prefetch_request", cancel_then_report)
+    assert runner_main([str(run_dir)]) == 130
+    result = json.loads((run_dir / "metadata.json").read_text())
+    assert result["status"] == "cancelled"
+    assert result["cancel_requested_at"] == requested_at
+    assert result["transfer_progress"]["objectsDownloaded"] == 7
+
+
+def test_prefetch_exception_preserves_cancellation_and_error(tmp_path, monkeypatch):
+    run_dir = tmp_path / "outputs" / "cancel-during-prefetch-error"
+    requested_at = "2026-08-13T00:00:03Z"
+    atomic_json(run_dir / "metadata.json", {
+        "run_uuid": "cancel-prefetch-error", "status": "created",
+        "kind": "inference", "lifecycle": {"prefetch": "pending", "inference": "created"},
+        "started_at": None, "ended_at": None,
+    })
+    atomic_json(run_dir / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "prefetch": {"version": 1},
+    })
+
+    def cancel_then_fail(_request, **_kwargs):
+        current = json.loads((run_dir / "metadata.json").read_text())
+        current.update(status="cancel_requested", cancel_requested_at=requested_at)
+        atomic_json(run_dir / "metadata.json", current)
+        atomic_json(run_dir / "cancel.json", {
+            "schema_version": 1, "run_uuid": current["run_uuid"],
+            "requested_at": requested_at,
+        })
+        raise RuntimeError("cancelled transfer detail")
+
+    monkeypatch.setattr(manager_runner, "execute_prefetch_request", cancel_then_fail)
+    assert runner_main([str(run_dir)]) == 130
+    result = json.loads((run_dir / "metadata.json").read_text())
+    assert result["status"] == "cancelled"
+    assert result["cancel_requested_at"] == requested_at
+    assert "cancelled transfer detail" in result["prefetch"]["error"]
+
+
+def test_post_exit_cancellation_wins_without_losing_artifacts(tmp_path, monkeypatch):
+    run_dir = tmp_path / "outputs" / "cancel-during-finalization"
+    requested_at = "2026-08-13T00:00:04Z"
+    atomic_json(run_dir / "metadata.json", {
+        "run_uuid": "cancel-finalize", "status": "created", "kind": "inference",
+        "lifecycle": {"inference": "created"}, "started_at": None, "ended_at": None,
+        "artifacts": {"provenance": "artifacts/inference.json", "inventory": []},
+    })
+    atomic_json(run_dir / "command.json", {
+        "resolved_argv": [sys.executable, "-c", "raise SystemExit(0)"],
+        "prefetch": None,
+    })
+
+    def cancel_while_loading(_path):
+        current = json.loads((run_dir / "metadata.json").read_text())
+        current.update(status="cancel_requested", cancel_requested_at=requested_at)
+        atomic_json(run_dir / "metadata.json", current)
+        atomic_json(run_dir / "cancel.json", {
+            "schema_version": 1, "run_uuid": current["run_uuid"],
+            "requested_at": requested_at,
+        })
+        return [{"kind": "manifest", "path": "kept.json"}], None
+
+    monkeypatch.setattr(manager_runner, "_load_completed_provenance", cancel_while_loading)
+    assert runner_main([str(run_dir)]) == 130
+    result = json.loads((run_dir / "metadata.json").read_text())
+    assert result["status"] == "cancelled"
+    assert result["cancel_requested_at"] == requested_at
+    assert result["artifacts"]["inventory"] == [{"kind": "manifest", "path": "kept.json"}]
+
+
+def test_windows_stop_escalates_for_every_surviving_descendant(monkeypatch):
+    class FakeProcess:
+        def __init__(self, pid):
+            self.pid = pid
+            self.terminated = False
+            self.killed = False
+            self.descendants = []
+
+        def children(self, recursive=False):
+            assert recursive
+            return self.descendants
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+    root = FakeProcess(4242)
+    first = FakeProcess(4243)
+    second = FakeProcess(4244)
+    root.descendants = [first, second]
+    waits = []
+
+    class FakePsutil:
+        Error = Exception
+
+        @staticmethod
+        def Process(pid):
+            assert pid == root.pid
+            return root
+
+        @staticmethod
+        def wait_procs(processes, timeout):
+            waits.append((list(processes), timeout))
+            return ([], [first, second]) if len(waits) == 1 else (list(processes), [])
+
+    class FakeChild:
+        pid = root.pid
+
+    monkeypatch.setitem(sys.modules, "psutil", FakePsutil)
+    monkeypatch.setattr(manager_runner.os, "name", "nt")
+    manager_runner._stop_child(FakeChild())
+    assert all(process.terminated for process in (first, second, root))
+    assert first.killed and second.killed
+    assert waits[0][1] == 3.0
+    assert waits[1][1] == 1.0
+
+
+def test_v1_inference_record_is_read_without_destructive_migration(tmp_path):
+    config = configured(tmp_path)
+    metadata_path = Path(config.output_dir) / "legacy" / "metadata.json"
+    legacy = {
+        "schema_version": 1,
+        "run_name": "legacy",
+        "run_uuid": "legacy-uuid",
+        "status": "completed",
+        "created_at": "2026-01-01T00:00:00Z",
+        "lifecycle": {"inference": "completed"},
+    }
+    atomic_json(metadata_path, legacy)
+    before = metadata_path.read_bytes()
+    records = read_runs(config)
+    assert records[0][1]["schema_version"] == 1
+    assert records[0][1].get("kind", "inference") == "inference"
+    assert metadata_path.read_bytes() == before
 
 def test_runner_captures_log_and_failed_exit(tmp_path):
     run_dir = tmp_path / "run with spaces"
