@@ -660,7 +660,13 @@ void MenuActionController::beginOpenDataSampleOpenTask(
     std::function<void(const OpenDataSampleOpenOutcome&)> onFinished,
     std::function<void(const vc3d::opendata::OpenDataSampleDownloadProgress&)> onProgress)
 {
-    const QString cacheDir = vc3d::remoteCachePath();
+    // Respect the same cache-root policy used by regular remote attachments:
+    // a project-persisted root first, then the configured viewer cache root,
+    // then the platform default. Calling remoteCachePath() without the
+    // configured suggestion made catalog opens silently write to ~/.VC3D even
+    // when the user (or an isolated agent run) selected a different cache.
+    const QString cacheDir = QString::fromStdString(
+        vc3d::remoteCacheRootForState(_window ? _window->_state : nullptr).string());
     const vc3d::opendata::OpenDataSample sampleCopy = sample;
     // Copy the selection by value so the worker thread never dereferences a
     // caller-owned pointer; a null selection means attach everything.

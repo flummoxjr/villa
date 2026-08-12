@@ -1561,6 +1561,41 @@ float QuadSurface::pointTo(cv::Vec3f &ptr, const cv::Vec3f &tgt, float th, int m
                            SurfacePatchIndex* surfaceIndex, PointIndex* pointIndex)
 {
     ensureLoaded();
+    // The randomized coarse search below assumes a grid with an interior
+    // (it samples 1..cols-2 / 1..rows-2). Generated line-annotation ribbons
+    // legitimately have only two or three columns when a saved fiber contains
+    // two or three control points. Running the interior search on those grids
+    // performs invalid modulo/index arithmetic and can crash while a viewer is
+    // merely projecting its focus marker. A tiny grid is cheap enough to scan
+    // exactly, and the nearest stored point is the stable answer available
+    // without a cell interior in both axes.
+    if (_points->rows < 4 || _points->cols < 4) {
+        float minimum = std::numeric_limits<float>::infinity();
+        int minimumRow = -1;
+        int minimumCol = -1;
+        for (int row = 0; row < _points->rows; ++row) {
+            for (int col = 0; col < _points->cols; ++col) {
+                const cv::Vec3f& point = (*_points)(row, col);
+                if (!std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+                    !std::isfinite(point[2]) || point[0] == -1.0f) {
+                    continue;
+                }
+                const float distance = cv::norm(point - tgt);
+                if (distance < minimum) {
+                    minimum = distance;
+                    minimumRow = row;
+                    minimumCol = col;
+                }
+            }
+        }
+        if (minimumRow < 0 || minimumCol < 0)
+            return -1.0f;
+        ptr = cv::Vec3f(static_cast<float>(minimumCol),
+                        static_cast<float>(minimumRow), 0.0f) -
+              cv::Vec3f(_center[0] * _scale[0],
+                        _center[1] * _scale[1], 0.0f);
+        return minimum;
+    }
     cv::Vec2f loc = cv::Vec2f(ptr[0], ptr[1]) + cv::Vec2f(_center[0]*_scale[0], _center[1]*_scale[1]);
     cv::Vec3f _out;
 

@@ -953,6 +953,13 @@ nlohmann::json placeholderMetadata(
     if (!meta.contains("scale")) {
         meta["scale"] = nlohmann::json::array({1.0, 1.0});
     }
+    if (!segment.width || !segment.height ||
+        *segment.width <= 0 || *segment.height <= 0) {
+        throw std::runtime_error(
+            "catalog segment has no valid width/height for a lazy placeholder");
+    }
+    meta["tiff_dimensions"] = nlohmann::json::array({
+        *segment.width, *segment.height});
     applyOpenDataMetadata(meta, sourceUrl, segment);
     meta["vc_open_data_catalog_segment_lineage_id"] = segmentStableId(segment);
     meta["vc_open_data_representation"] = representation;

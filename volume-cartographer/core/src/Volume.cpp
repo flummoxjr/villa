@@ -1344,8 +1344,9 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
     // Parse the client-side view selector before resolving S3 or constructing
     // any network URL.
     const auto spec = vc::parseRemoteVolumeSpec(url);
-    vc::HttpAuth auth = authIn;
-    if (spec.useAwsSigv4 && auth.empty()) {
+    vc::HttpAuth auth = vc::isPublicOpenDataLocation(url) ? vc::HttpAuth{} : authIn;
+    if (spec.useAwsSigv4 && auth.empty() &&
+        !vc::isPublicOpenDataLocation(url)) {
         auth = vc::loadAwsCredentials();
         if (auth.region.empty())
             auth.region = spec.awsRegion;

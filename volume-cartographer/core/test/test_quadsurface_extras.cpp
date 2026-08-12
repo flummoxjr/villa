@@ -183,6 +183,31 @@ TEST_CASE("pointTo with a SurfacePatchIndex hint")
     CHECK(d >= 0.0f);
 }
 
+TEST_CASE("pointTo safely projects tiny generated-ribbon grids")
+{
+    for (const auto [rows, cols] : {std::pair{21, 2}, std::pair{21, 3},
+                                    std::pair{2, 21}, std::pair{3, 21}}) {
+        cv::Mat_<cv::Vec3f> points(rows, cols);
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < cols; ++col)
+                points(row, col) = {float(col), float(row), 5.0f};
+        }
+        QuadSurface surface(points, cv::Vec2f(1.0f, 1.0f));
+        cv::Vec3f pointer{0.0f, 0.0f, 0.0f};
+        const float distance = surface.pointTo(
+            pointer, {float(cols - 1), float(rows - 1), 5.0f},
+            0.5f, 100, nullptr, nullptr);
+        CHECK(distance == doctest::Approx(0.0f));
+        // pointTo returns surface-relative coordinates.  The final row/column
+        // cannot be passed through coord(), whose interpolation contract
+        // deliberately excludes the last grid edge, so verify the exact
+        // relative pointer instead.
+        CHECK(pointer[0] == doctest::Approx(float(cols - 1) - cols / 2.0f));
+        CHECK(pointer[1] == doctest::Approx(float(rows - 1) - rows / 2.0f));
+        CHECK(pointer[2] == doctest::Approx(0.0f));
+    }
+}
+
 TEST_CASE("orientZUp with deliberate Z gradient runs without crashing")
 {
     cv::Mat_<cv::Vec3f> m(32, 32);
