@@ -197,6 +197,8 @@ set(srcs
     NeuralTraceServiceManager.hpp
     LasagnaServiceManager.cpp
     LasagnaServiceManager.hpp
+    LasagnaManagerClient.cpp
+    LasagnaManagerClient.hpp
     SpiralArtifactCache.cpp
     SpiralArtifactCache.hpp
     SpiralBrushController.cpp
