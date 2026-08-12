@@ -129,6 +129,7 @@ class StatusDockPanelHost;
 class ViewerCompositePanel;
 class LineAnnotationDialog;
 class SpiralWorkspace;
+class SpiralController;
 
 class CWindow : public QMainWindow
 {
@@ -247,6 +248,7 @@ private:
     void switchToLasagnaWorkspace();
     void switchToMainWorkspace();
     void switchToFiberSliceWorkspace();
+    void switchToSpiralWorkspace();
     void openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QString& title);
     void repeatLastLasagnaAction();
     void selectLasagnaOutputSegment(const QString& outputName);
@@ -421,6 +423,7 @@ private:
     QMainWindow* _intersectionsWorkspaceWindow{nullptr};
     QMainWindow* _spiralWorkspaceWindow{nullptr};
     SpiralWorkspace* _spiralWorkspace{nullptr};
+    std::unique_ptr<SpiralController> _spiralController;
     QDockWidget* _atlasOverviewDock{nullptr};
     QDockWidget* _atlasSearchDock{nullptr};
     QDockWidget* _inkDetectionDock{nullptr};

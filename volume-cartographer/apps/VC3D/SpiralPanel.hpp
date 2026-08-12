@@ -25,7 +25,7 @@ class QProgressBar;
 class QSlider;
 class QToolButton;
 class QTimer;
-class SpiralServiceManager;
+class SpiralController;
 class SpiralConfigProfileEditor;
 class QFormLayout;
 
@@ -33,7 +33,7 @@ class SpiralPanel : public QWidget
 {
     Q_OBJECT
 public:
-    explicit SpiralPanel(SpiralServiceManager* service, QWidget* parent = nullptr);
+    explicit SpiralPanel(SpiralController* service, QWidget* parent = nullptr);
     QComboBox* volumeSelectionControl() const
     {
         return _volumeSelector ? _volumeSelector->comboBox() : nullptr;
@@ -90,7 +90,7 @@ private:
     QString formSettingsPrefix() const;
     void guardSessionExit(std::function<void()> action);
 
-    SpiralServiceManager* _service = nullptr;
+    SpiralController* _service = nullptr;
     QHash<QString, QLineEdit*> _paths;
     QHash<QString, QToolButton*> _pathBrowseButtons;
     QHash<QString, QCheckBox*> _visibilityChecks;

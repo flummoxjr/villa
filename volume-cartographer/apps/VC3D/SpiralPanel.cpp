@@ -2,7 +2,7 @@
 
 #include "SpiralReloadComparison.hpp"
 #include "SpiralSessionSync.hpp"
-#include "SpiralServiceManager.hpp"
+#include "SpiralController.hpp"
 #include "VCSettings.hpp"
 #include "elements/CollapsibleSettingsGroup.hpp"
 #include "elements/SpiralConfigProfileEditor.hpp"
@@ -47,7 +47,7 @@ const QString kLocalhostProfileId = QStringLiteral("localhost");
 constexpr int kLocalCheckpointRole = Qt::UserRole + 1;
 }
 
-SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
+SpiralPanel::SpiralPanel(SpiralController* service, QWidget* parent)
     : QWidget(parent), _service(service)
 {
     auto* rootLayout = new QVBoxLayout(this);
@@ -815,7 +815,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
         }
     });
 
-    connect(_service, &SpiralServiceManager::connectionStateChanged, this,
+    connect(_service, &SpiralController::connectionStateChanged, this,
             [this](SpiralServiceManager::ConnectionState state, const QString& message) {
                 using CS = SpiralServiceManager::ConnectionState;
                 QString text;
@@ -870,9 +870,9 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 }
                 _state->setText(tr("Service: %1").arg(text));
             });
-    connect(_service, &SpiralServiceManager::datasetResolved, this,
+    connect(_service, &SpiralController::datasetResolved, this,
             [this](const QJsonObject&) { refreshCheckpointChoices(); });
-    connect(_service, &SpiralServiceManager::datasetResolved, this, [this](const QJsonObject& value) {
+    connect(_service, &SpiralController::datasetResolved, this, [this](const QJsonObject& value) {
         // The scroll specification belongs to the dataset, not to a session, so
         // it is reported whether or not one is attached.
         applyScrollSpec(value.value(QStringLiteral("scroll_spec")).toObject());
@@ -882,9 +882,9 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
         if (!_hasSession)
             applyResolution(value, true);
     });
-    connect(_service, &SpiralServiceManager::configurationCatalogChanged,
+    connect(_service, &SpiralController::configurationCatalogChanged,
             _advancedProfiles, &SpiralConfigProfileEditor::setCatalog);
-    connect(_service, &SpiralServiceManager::configurationCatalogChanged,
+    connect(_service, &SpiralController::configurationCatalogChanged,
             this, [this](const QJsonObject& catalog) {
                 _runMutablePaths.clear();
                 const QJsonObject schema =
@@ -904,10 +904,10 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 }
                 refreshReloadRequired();
             });
-    connect(_service, &SpiralServiceManager::configurationReviewRequested,
+    connect(_service, &SpiralController::configurationReviewRequested,
             _advancedProfiles, &SpiralConfigProfileEditor::showWindow);
-    connect(_service, &SpiralServiceManager::sessionStatusChanged, this, &SpiralPanel::updateStatus);
-    connect(_service, &SpiralServiceManager::previewTransferProgress, this,
+    connect(_service, &SpiralController::sessionStatusChanged, this, &SpiralPanel::updateStatus);
+    connect(_service, &SpiralController::previewTransferProgress, this,
             [this](const QString& phase, const QString& fileName,
                    int filesComplete, int totalFiles,
                    qint64 bytesReceived, qint64 totalBytes) {
@@ -945,24 +945,24 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                     _previewProgress->setRange(0, 0);
                 }
             });
-    connect(_service, &SpiralServiceManager::previewAvailable, this,
+    connect(_service, &SpiralController::previewAvailable, this,
             [this](const QString&, qint64) {
                 _previewTransferActive = false;
                 _previewTransferText.clear();
                 _previewProgress->setVisible(false);
             });
-    connect(_service, &SpiralServiceManager::sessionSynchronized,
+    connect(_service, &SpiralController::sessionSynchronized,
             this, &SpiralPanel::synchronizeSession);
-    connect(_service, &SpiralServiceManager::errorOccurred, this, [this](const QString& error) {
+    connect(_service, &SpiralController::errorOccurred, this, [this](const QString& error) {
         _warnings->setText(error);
     });
-    connect(_service, &SpiralServiceManager::checkpointUploadProgress, this,
+    connect(_service, &SpiralController::checkpointUploadProgress, this,
             [this](qint64 sent, qint64 total) {
                 if (total > 0)
                     _state->setText(tr("Uploading resume checkpoint… %1 / %2 MB")
                                         .arg(sent / 1000000).arg(total / 1000000));
             });
-    connect(_service, &SpiralServiceManager::checkpointDownloadFinished, this,
+    connect(_service, &SpiralController::checkpointDownloadFinished, this,
             [this](const QString& path, const QString& error) {
                 _checkpointDownloadTimer->stop();
                 _checkpointDownloadActive = false;
@@ -986,7 +986,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 }
                 _downloadCheckpoint->setEnabled(_connected && _sessionRunnable);
             });
-    connect(_service, &SpiralServiceManager::checkpointDownloadProgress, this,
+    connect(_service, &SpiralController::checkpointDownloadProgress, this,
             [this, refreshCheckpointDownload](const QString& phase,
                                               qint64 received, qint64 total) {
                 _checkpointDownloadPhase = phase;
@@ -994,7 +994,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 _checkpointTotalBytes = total;
                 refreshCheckpointDownload();
             });
-    connect(_service, &SpiralServiceManager::inputUploadFinished, this,
+    connect(_service, &SpiralController::inputUploadFinished, this,
             [this](const QString& inputId, const QString& error) {
                 if (error.isEmpty())
                     _warnings->setText(tr("Added %1 to the current fit; it is used on the next run").arg(inputId));
@@ -1074,7 +1074,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                                 runAdvancedConfig(),
                                 sessionRequest().value(QStringLiteral("paths")).toObject());
     });
-    connect(_stop, &QPushButton::clicked, _service, &SpiralServiceManager::stopAfterIteration);
+    connect(_stop, &QPushButton::clicked, _service, &SpiralController::stopAfterIteration);
     connect(_save, &QPushButton::clicked, this, [this]() {
         // The service places checkpoints under its own output directory, so
         // the only thing left for the user to choose is the name. That is
@@ -1120,7 +1120,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
         _service->loadCheckpoint(local ? QString() : selected,
                                  local ? selected : QString());
     });
-    connect(_service, &SpiralServiceManager::checkpointLoadRefused, this,
+    connect(_service, &SpiralController::checkpointLoadRefused, this,
             [this](const QString& hostPath, const QString& localPath,
                    const QStringList& reasons, const QString& stage,
                    const QString& message) {
@@ -1155,7 +1155,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
                 _warnings->setText(tr("Rebuilding the fit from the checkpoint…"));
                 _service->loadCheckpoint(hostPath, localPath, true);
             });
-    connect(_service, &SpiralServiceManager::checkpointLoaded, this,
+    connect(_service, &SpiralController::checkpointLoaded, this,
             [this](const QString& hostPath, qint64 iteration) {
                 _warnings->setText(
                     tr("Loaded %1 into the resident fit at iteration %2")
@@ -1338,7 +1338,7 @@ void SpiralPanel::applyProfileFields(const SpiralServiceProfile& profile)
     _apiKeyRow->setVisible(!localhost);
     _apiKey->setPlaceholderText(
         ssh ? tr("Optional override — read from the host over SSH when empty")
-            : tr("Printed by the service at startup (or set SPIRAL_API_KEY)"));
+            : tr("Session-only override (or set SPIRAL_API_KEY)"));
     _mappingRow->setVisible(!localhost);
     // The launch binding only exists for the locally owned service; remote
     // profiles display the service's advertised paths instead.

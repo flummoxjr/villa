@@ -6,7 +6,7 @@
 #include "Keybinds.hpp"
 #include "SpiralPanel.hpp"
 #include "SpiralBrushController.hpp"
-#include "SpiralServiceManager.hpp"
+#include "SpiralController.hpp"
 #include "SurfaceOverlayColors.hpp"
 #include "VCSettings.hpp"
 #include "ViewerManager.hpp"
@@ -75,8 +75,9 @@ QImage maskOverlayToSurface(
 
 } // namespace
 
-SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
-    : QMainWindow(parent), _mainState(mainState)
+SpiralWorkspace::SpiralWorkspace(CState* mainState, SpiralController* controller,
+                                 QWidget* parent)
+    : QMainWindow(parent), _mainState(mainState), _service(controller)
 {
     setObjectName(QStringLiteral("spiralWorkspaceWindow"));
     setDockOptions(QMainWindow::AnimatedDocks | QMainWindow::AllowNestedDocks | QMainWindow::AllowTabbedDocks);
@@ -149,8 +150,6 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
                 if (!items.isEmpty()) cacheStatsLabel->setText(items.join(QStringLiteral("  ")));
             });
 
-    _service = new SpiralServiceManager(this);
-
     _pythonOutputDialog = new QDialog(this, Qt::Window);
     _pythonOutputDialog->setObjectName(QStringLiteral("spiralPythonOutputDialog"));
     _pythonOutputDialog->setWindowTitle(tr("Spiral Python Output"));
@@ -166,17 +165,17 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
     pythonOutputLayout->addWidget(_pythonOutput);
     // The service suppresses successful polling access lines at the source
     // (SpiralHandler.log_request), so every relayed message is worth showing.
-    connect(_service, &SpiralServiceManager::logMessage, _pythonOutput,
+    connect(_service, &SpiralController::logMessage, _pythonOutput,
             [this](const QString& message) {
                 _pythonOutput->appendOutput(message);
             });
-    connect(_service, &SpiralServiceManager::errorOccurred, this, [this](const QString& error) {
+    connect(_service, &SpiralController::errorOccurred, this, [this](const QString& error) {
         statusBar()->showMessage(error, 15000);
         // The dialog stays where the user left it; the status bar carries the
         // error and the panel's "Logs" button opens the detail on demand.
         _pythonOutput->appendOutput(tr("Error: %1").arg(error));
     });
-    connect(_service, &SpiralServiceManager::inputUploadFinished, this,
+    connect(_service, &SpiralController::inputUploadFinished, this,
             [this](const QString& inputId, const QString& error) {
                 statusBar()->showMessage(
                     error.isEmpty()
@@ -226,7 +225,7 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
                 }
                 maybeCommitForPendingExit();
             });
-    connect(_service, &SpiralServiceManager::commitInputsFinished, this,
+    connect(_service, &SpiralController::commitInputsFinished, this,
             [this](const QStringList& committed, const QString& error) {
                 if (!error.isEmpty()) {
                     _commitAfterBrushUploads = false;
@@ -344,8 +343,8 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
                 _lossMapOpacity = opacity;
                 updateLossMapOverlay();
             });
-    connect(_service, &SpiralServiceManager::previewAvailable, this, &SpiralWorkspace::loadPreview);
-    connect(_service, &SpiralServiceManager::connectionStateChanged, this,
+    connect(_service, &SpiralController::previewAvailable, this, &SpiralWorkspace::loadPreview);
+    connect(_service, &SpiralController::connectionStateChanged, this,
             [this](SpiralServiceManager::ConnectionState state, const QString&) {
                 using CS = SpiralServiceManager::ConnectionState;
                 if (state == CS::Starting || state == CS::Connecting) {
@@ -371,11 +370,11 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
                            "stdout / stderr will be relayed every 10 seconds."));
                 }
             });
-    connect(_service, &SpiralServiceManager::sessionActiveChanged, this,
+    connect(_service, &SpiralController::sessionActiveChanged, this,
             &SpiralWorkspace::spiralSessionActiveChanged);
-    connect(_service, &SpiralServiceManager::sessionStatusChanged, this,
+    connect(_service, &SpiralController::sessionStatusChanged, this,
             &SpiralWorkspace::updatePendingPatchIds);
-    connect(_service, &SpiralServiceManager::sessionSynchronized, this,
+    connect(_service, &SpiralController::sessionSynchronized, this,
             [this](const QJsonObject& request, const QJsonObject& status) {
                 const QJsonObject paths =
                     request.value(QStringLiteral("paths")).toObject();
@@ -413,6 +412,9 @@ SpiralWorkspace::SpiralWorkspace(CState* mainState, QWidget* parent)
                 loadInputSurfaces(paths, static_cast<quint64>(generation));
             });
     synchronizeVolume(_mainState ? _mainState->currentVolume() : nullptr);
+    // A reconstructed workspace joins the existing application-lifetime
+    // controller after all panel/workspace signal connections are installed.
+    QTimer::singleShot(0, _service, &SpiralController::replayCachedState);
 }
 
 QString SpiralWorkspace::mapServicePath(const QString& servicePath) const
@@ -890,7 +892,6 @@ SpiralWorkspace::~SpiralWorkspace()
     if (_viewerManager) _viewerManager->beginShutdown();
     // Disconnecting never terminates a service VC3D did not launch; only an
     // owned local process is stopped.
-    if (_service) _service->disconnectFromService();
     if (_state) {
         _state->setVpkg(nullptr); // the package is borrowed from Main; drop it so closeAll() cannot unload Main's surfaces
         _state->closeAll();

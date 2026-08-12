@@ -5,6 +5,7 @@
 #include "RenderBenchRecorder.hpp"
 #include "RenderBenchReplay.hpp"
 #include "StatusDockPanelHost.hpp"
+#include "SpiralController.hpp"
 
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/render/DecodedChunkCacheBudget.hpp"
@@ -2398,6 +2399,9 @@ CWindow::CWindow(size_t cacheSizeGB, RenderBenchOptions benchOptions) :
                                                   vc3d::settings::viewer::MIRROR_CURSOR_TO_SEGMENTATION_DEFAULT).toBool();
     setWindowIcon(QPixmap(":/images/logo.png"));
     ui.setupUi(this);
+    // Application lifetime: the GUI workspace can be reconstructed while the
+    // service connection, operation history, and event cursor stay stable.
+    _spiralController = std::make_unique<SpiralController>(this);
     QWidget* segmentCentralWidget = takeCentralWidget();
     auto* segmentWorkspaceWindow = new DockMenuMainWindow(this);
     segmentWorkspaceWindow->setDockMenuBuilder([this](QMenu* menu) {
@@ -2566,7 +2570,7 @@ CWindow::CWindow(size_t cacheSizeGB, RenderBenchOptions benchOptions) :
         const int spiralIndex = _workspaceTabs->indexOf(_spiralWorkspaceWindow);
         auto* shell = _spiralWorkspaceWindow;
         _workspaceTabs->removeTab(spiralIndex);
-        _spiralWorkspace = new SpiralWorkspace(_state, this);
+        _spiralWorkspace = new SpiralWorkspace(_state, _spiralController.get(), this);
         _spiralWorkspace->setProperty("workspaceId", QStringLiteral("spiral"));
         _spiralWorkspaceWindow = _spiralWorkspace;
         _workspaceTabs->insertTab(spiralIndex, _spiralWorkspace, tr("Spiral"));
@@ -4345,6 +4349,19 @@ void CWindow::switchToFiberSliceWorkspace()
         _workspaceTabs->setCurrentIndex(index);
         _fiberSliceWorkspaceWindow->raise();
         _fiberSliceWorkspaceWindow->setFocus(Qt::ShortcutFocusReason);
+    }
+}
+
+void CWindow::switchToSpiralWorkspace()
+{
+    if (!_workspaceTabs || !_spiralWorkspaceWindow) {
+        return;
+    }
+    const int index = _workspaceTabs->indexOf(_spiralWorkspaceWindow);
+    if (index >= 0) {
+        _workspaceTabs->setCurrentIndex(index);
+        _spiralWorkspaceWindow->raise();
+        _spiralWorkspaceWindow->setFocus(Qt::ShortcutFocusReason);
     }
 }
 

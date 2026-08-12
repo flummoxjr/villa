@@ -27,7 +27,7 @@ class QComboBox;
 class QKeyEvent;
 class QuadSurface;
 class SpiralPanel;
-class SpiralServiceManager;
+class SpiralController;
 class ViewerManager;
 class ViewerSplitGrid;
 class VolumePkg;
@@ -41,7 +41,8 @@ class SpiralWorkspace : public QMainWindow
 {
     Q_OBJECT
 public:
-    explicit SpiralWorkspace(CState* mainState, QWidget* parent = nullptr);
+    explicit SpiralWorkspace(CState* mainState, SpiralController* controller,
+                             QWidget* parent = nullptr);
     ~SpiralWorkspace() override;
 
     ViewerManager* viewerManager() const { return _viewerManager.get(); }
@@ -149,7 +150,7 @@ private:
     std::unique_ptr<SpiralOverlayController> _overlay;
     std::unique_ptr<SpiralBrushController> _brush;
     std::unique_ptr<SegmentationOverlayController> _surfaceOverlapOverlay;
-    SpiralServiceManager* _service = nullptr;
+    SpiralController* _service = nullptr;
     SpiralPanel* _panel = nullptr;
     ConsoleOutputWidget* _pythonOutput = nullptr;
     QDialog* _pythonOutputDialog = nullptr;
