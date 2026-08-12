@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/RemoteAuth.hpp"
+#include "vc/lasagna/Dataset.hpp"
 
 class CWindow;
 class Volume;
@@ -46,6 +48,11 @@ struct VolumeAttachmentOutcome {
     QString projectPath;
 };
 
+struct LasagnaAttachmentPreparation {
+    QString error;
+    std::vector<VolumePkg::PreparedVolumeAttachment> volumes;
+};
+
 class VolumeAttachmentController final : public QObject
 {
 public:
@@ -63,6 +70,13 @@ public:
         std::function<void(const VolumeAttachmentOutcome&)> onFinished,
         QString* errorMessage = nullptr);
     bool inFlight() const;
+
+    // Presentation-neutral preparation shared by GUI and automation. The
+    // caller commits the returned volumes transactionally on the GUI thread.
+    static LasagnaAttachmentPreparation prepareLasagnaDataset(
+        const QString& location,
+        const vc::lasagna::LasagnaDatasetOpenOptions& openOptions,
+        bool fiberInference);
 
     bool resolveRemoteAuth(
         const QString& url,

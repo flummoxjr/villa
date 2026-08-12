@@ -27,9 +27,6 @@
 #include "vc/core/util/LoadJson.hpp"
 #include "vc/core/util/VolpkgConvert.hpp"
 #include "vc/core/types/Segmentation.hpp"
-#include "vc/fiber_tracer/FiberTrace.hpp"
-#include "vc/lasagna/Dataset.hpp"
-#include "vc/lasagna/ProjectVolumes.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -95,8 +92,7 @@ struct MenuActionController::OpenDataOpenTaskResult {
 };
 
 struct MenuActionController::LasagnaAttachTaskResult {
-    std::vector<VolumePkg::PreparedVolumeAttachment> volumes;
-    QString error;
+    LasagnaAttachmentPreparation prepared;
 };
 
 MenuActionController::MenuActionController(CWindow* window)
@@ -1891,8 +1887,10 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
             _attachLasagnaManifestAct->setEnabled(true);
         if (_attachRemoteLasagnaManifestAct)
             _attachRemoteLasagnaManifestAct->setEnabled(true);
-        if (!task.error.isEmpty()) {
-            QMessageBox::warning(_window, QObject::tr("Attach Lasagna failed"), task.error);
+        if (!task.prepared.error.isEmpty()) {
+            QMessageBox::warning(
+                _window, QObject::tr("Attach Lasagna failed"),
+                task.prepared.error);
             return;
         }
         if (!_window || !_window->_state || _window->_state->vpkg() != targetPackage) {
@@ -1901,7 +1899,9 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
         }
         try {
             const auto result =
-                targetPackage->attachPreparedLasagnaDataset(persistedLocation, {}, fiberInference, task.volumes, cacheRoot.toStdString());
+                targetPackage->attachPreparedLasagnaDataset(
+                    persistedLocation, {}, fiberInference,
+                    task.prepared.volumes, cacheRoot.toStdString());
             if (result == VolumePkg::AttachLasagnaResult::VolumeIdConflict) {
                 QMessageBox::warning(_window, QObject::tr("Attach Lasagna failed"), QObject::tr("A Lasagna volume conflicts with an existing volume id."));
                 return;
@@ -1917,23 +1917,9 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
     _attachRemoteLasagnaManifestAct->setEnabled(false);
     watcher->setFuture(QtConcurrent::run([persistedLocation, openOptions, fiberInference]() {
         LasagnaAttachTaskResult result;
-        try {
-            const auto dataset = vc::lasagna::LasagnaDataset::openLocation(persistedLocation, openOptions);
-            if (dataset.manifest().groups.empty())
-                throw std::runtime_error("Lasagna manifest contains no channel groups");
-            if (fiberInference)
-                (void)vc::fiber_tracer::resolveFiberPredictionTraceScales(dataset.manifest());
-            else if (!dataset.hasNormalSource())
-                throw std::runtime_error("regular Lasagna data requires grad_mag, nx, and ny normal channels");
-            for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
-                     dataset, persistedLocation)) {
-                result.volumes.push_back({std::move(prepared.location), std::move(prepared.tags), std::move(prepared.volume)});
-            }
-        } catch (const std::exception& error) {
-            result.error = QString::fromUtf8(error.what());
-        } catch (...) {
-            result.error = QObject::tr("Unknown error while loading the Lasagna manifest.");
-        }
+        result.prepared = VolumeAttachmentController::prepareLasagnaDataset(
+            QString::fromStdString(persistedLocation), openOptions,
+            fiberInference);
         return result;
     }));
 }

@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 #include "CState.hpp"
@@ -19,6 +20,8 @@
 
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/types/VolumePkg.hpp"
+#include "vc/fiber_tracer/FiberTrace.hpp"
+#include "vc/lasagna/ProjectVolumes.hpp"
 #include "vc/core/util/RemoteUrl.hpp"
 
 struct VolumeAttachmentController::TaskResult {
@@ -226,6 +229,42 @@ bool VolumeAttachmentController::start(
 bool VolumeAttachmentController::inFlight() const
 {
     return _inFlight;
+}
+
+LasagnaAttachmentPreparation VolumeAttachmentController::prepareLasagnaDataset(
+    const QString& location,
+    const vc::lasagna::LasagnaDatasetOpenOptions& openOptions,
+    bool fiberInference)
+{
+    LasagnaAttachmentPreparation result;
+    try {
+        const auto dataset = vc::lasagna::LasagnaDataset::openLocation(
+            location.toStdString(), openOptions);
+        if (dataset.manifest().groups.empty())
+            throw std::runtime_error(
+                "Lasagna manifest contains no channel groups");
+        if (fiberInference) {
+            (void)vc::fiber_tracer::resolveFiberPredictionTraceScales(
+                dataset.manifest());
+        } else if (!dataset.hasNormalSource()) {
+            throw std::runtime_error(
+                "regular Lasagna data requires grad_mag, nx, and ny normal channels");
+        }
+        for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
+                 dataset, location.toStdString())) {
+            result.volumes.push_back({
+                std::move(prepared.location),
+                std::move(prepared.tags),
+                std::move(prepared.volume),
+            });
+        }
+    } catch (const std::exception& error) {
+        result.error = QString::fromUtf8(error.what());
+    } catch (...) {
+        result.error = QObject::tr(
+            "Unknown error while preparing the Lasagna dataset.");
+    }
+    return result;
 }
 
 bool VolumeAttachmentController::resolveRemoteAuth(
