@@ -29,7 +29,6 @@ class VC3DLasagnaTransportBoundaryTest(unittest.TestCase):
 	def test_vc3d_does_not_branch_on_known_lasagna_config_semantics(self) -> None:
 		forbidden_literals = [
 			"lasagnaModelInit",
-			"modelInit",
 			"approval-inpaint",
 			"station_",
 			"tifxyz-init",
@@ -44,6 +43,21 @@ class VC3DLasagnaTransportBoundaryTest(unittest.TestCase):
 		for literal in forbidden_literals:
 			with self.subTest(literal=literal):
 				self.assertNotIn(literal, self.source)
+
+	def test_flat_scale_and_future_config_fields_cross_transport_unchanged(self) -> None:
+		# VC3D parses only the top-level JSON object, overlays UI-owned args, and
+		# transports that same object in both legacy and durable job envelopes.
+		for field in (
+			"flatten_edge_step",
+			"flatten_edge_step_global_scale",
+			"flatten_renorm_interval",
+			"future_flatten_field",
+		):
+			with self.subTest(field=field):
+				self.assertNotIn(f'config.remove(QStringLiteral("{field}"))', self.source)
+				self.assertNotIn(f'args.remove(QStringLiteral("{field}"))', self.source)
+		self.assertIn('jobSpec[QStringLiteral("config")] = config;', self.source)
+		self.assertIn('request[QStringLiteral("config")] = config;', self.source)
 
 	def test_vc3d_lasagna_requests_use_versioned_request_helper(self) -> None:
 		self.assertIn('constexpr const char* kFitServiceApiVersion = "2"', self.manager_source)

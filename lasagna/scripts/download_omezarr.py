@@ -328,18 +328,24 @@ def _save_noremote(local_root: str, noremote: dict[int, set[str]]) -> None:
 # S3 helpers using boto3 directly
 # ---------------------------------------------------------------------------
 
-def _s3_read_bytes(bucket: str, key: str, anon: bool) -> bytes:
-    client = _get_s3_client(anon)
+def _s3_read_bytes(
+    bucket: str, key: str, anon: bool, region: str | None = None,
+) -> bytes:
+    client = _get_s3_client(anon, region=region)
     resp = client.get_object(Bucket=bucket, Key=key)
     return resp["Body"].read()
 
 
-def _s3_read_json(bucket: str, key: str, anon: bool) -> dict:
-    return json.loads(_s3_read_bytes(bucket, key, anon))
+def _s3_read_json(
+    bucket: str, key: str, anon: bool, region: str | None = None,
+) -> dict:
+    return json.loads(_s3_read_bytes(bucket, key, anon, region))
 
 
-def _s3_exists(bucket: str, key: str, anon: bool) -> bool:
-    client = _get_s3_client(anon)
+def _s3_exists(
+    bucket: str, key: str, anon: bool, region: str | None = None,
+) -> bool:
+    client = _get_s3_client(anon, region=region)
     try:
         client.head_object(Bucket=bucket, Key=key)
         return True
@@ -347,9 +353,11 @@ def _s3_exists(bucket: str, key: str, anon: bool) -> bool:
         return False
 
 
-def _s3_list_prefix(bucket: str, prefix: str, anon: bool) -> list[str]:
+def _s3_list_prefix(
+    bucket: str, prefix: str, anon: bool, region: str | None = None,
+) -> list[str]:
     """List immediate children (CommonPrefixes + Contents) under prefix."""
-    client = _get_s3_client(anon)
+    client = _get_s3_client(anon, region=region)
     if not prefix.endswith("/"):
         prefix += "/"
     result: list[str] = []
@@ -362,18 +370,22 @@ def _s3_list_prefix(bucket: str, prefix: str, anon: bool) -> list[str]:
     return result
 
 
-def _s3_iter_objects(bucket: str, prefix: str, anon: bool):
+def _s3_iter_objects(
+    bucket: str, prefix: str, anon: bool, region: str | None = None,
+):
     """Yield all object keys under prefix as S3 listing pages arrive."""
-    client = _get_s3_client(anon)
+    client = _get_s3_client(anon, region=region)
     paginator = client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             yield obj["Key"]
 
 
-def _s3_list_objects(bucket: str, prefix: str, anon: bool) -> list[str]:
+def _s3_list_objects(
+    bucket: str, prefix: str, anon: bool, region: str | None = None,
+) -> list[str]:
     """List all object keys under prefix."""
-    return list(_s3_iter_objects(bucket, prefix, anon))
+    return list(_s3_iter_objects(bucket, prefix, anon, region))
 
 
 # ---------------------------------------------------------------------------
@@ -459,8 +471,10 @@ def _remaining_download_estimate(s: dict) -> tuple[int, bool]:
 # OME-Zarr metadata
 # ---------------------------------------------------------------------------
 
-def _discover_levels(bucket: str, prefix: str, anon: bool) -> list[int]:
-    entries = _s3_list_prefix(bucket, prefix, anon)
+def _discover_levels(
+    bucket: str, prefix: str, anon: bool, region: str | None = None,
+) -> list[int]:
+    entries = _s3_list_prefix(bucket, prefix, anon, region)
     levels: list[int] = []
     for e in entries:
         name = e.rstrip("/").rsplit("/", 1)[-1]
@@ -469,7 +483,7 @@ def _discover_levels(bucket: str, prefix: str, anon: bool) -> list[int]:
         except ValueError:
             continue
         zarray_key = f"{prefix}/{name}/.zarray"
-        if _s3_exists(bucket, zarray_key, anon):
+        if _s3_exists(bucket, zarray_key, anon, region):
             levels.append(lvl)
     return sorted(levels)
 
@@ -498,8 +512,11 @@ def _parse_multiscales(zattrs: dict) -> dict[int, list[float]]:
     return result
 
 
-def _level_meta(bucket: str, prefix: str, level: int, anon: bool) -> dict:
-    zarray = _s3_read_json(bucket, f"{prefix}/{level}/.zarray", anon)
+def _level_meta(
+    bucket: str, prefix: str, level: int, anon: bool,
+    region: str | None = None,
+) -> dict:
+    zarray = _s3_read_json(bucket, f"{prefix}/{level}/.zarray", anon, region)
     shape = tuple(zarray["shape"])
     chunks = tuple(zarray["chunks"])
     dim_sep = zarray.get("dimension_separator", ".")
@@ -583,6 +600,7 @@ def _list_remote_chunk_keys(
     dim_sep: str,
     anon: bool,
     expected_indices: list[tuple[int, int, int]] | None = None,
+    region: str | None = None,
 ) -> set[str]:
     prefix_with_slash = level_prefix.rstrip("/") + "/"
     expected_keys = (
@@ -604,7 +622,7 @@ def _list_remote_chunk_keys(
         prefixes = [prefix_with_slash]
 
     for list_prefix in prefixes:
-        for obj_key in _s3_list_objects(bucket, list_prefix, anon):
+        for obj_key in _s3_list_objects(bucket, list_prefix, anon, region):
             if not obj_key.startswith(prefix_with_slash):
                 continue
             rel = obj_key[len(prefix_with_slash):]
@@ -730,6 +748,7 @@ def _scanner_impl(
     download_queue: queue.Queue,
     stats: Stats,
     stop_event: threading.Event,
+    region: str | None = None,
 ) -> None:
     base_scale = multiscales.get(0, [1.0, 1.0, 1.0])
 
@@ -828,7 +847,7 @@ def _scanner_impl(
             found: set[str] = set()
             stats.set_inventory_prefix(list_prefix)
             try:
-                for obj_key in _s3_iter_objects(bucket, list_prefix, anon):
+                for obj_key in _s3_iter_objects(bucket, list_prefix, anon, region):
                     if stop_event.is_set():
                         break
                     stats.inc(inventory_objects=1)
@@ -918,10 +937,11 @@ def _download_one(
     level: int = 0,
     chunk_key: str = "",
     max_retries: int = 3,
+    region: str | None = None,
 ) -> bool:
     for attempt in range(max_retries):
         try:
-            client = _get_s3_client(anon)
+            client = _get_s3_client(anon, region=region)
             resp = client.get_object(Bucket=bucket, Key=s3_key)
             data = resp["Body"].read()
             os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
@@ -1182,18 +1202,18 @@ def main(
         lpath = os.path.join(local_root, meta_file)
         if not os.path.exists(lpath):
             try:
-                data = _s3_read_json(bucket, s3key, anon)
+                data = _s3_read_json(bucket, s3key, anon, args.region)
                 _write_local_json(lpath, data)
             except (botocore.exceptions.ClientError, FileNotFoundError):
                 pass
 
     try:
-        zattrs = _s3_read_json(bucket, f"{prefix}/.zattrs", anon)
+        zattrs = _s3_read_json(bucket, f"{prefix}/.zattrs", anon, args.region)
     except (botocore.exceptions.ClientError, FileNotFoundError):
         zattrs = {}
 
     multiscales = _parse_multiscales(zattrs)
-    available_levels = _discover_levels(bucket, prefix, anon)
+    available_levels = _discover_levels(bucket, prefix, anon, args.region)
     if not available_levels:
         print("ERROR: no OME-Zarr levels found", file=sys.stderr)
         return 1
@@ -1219,7 +1239,7 @@ def main(
 
     levels_meta: dict[int, dict] = {}
     for lvl in levels:
-        meta = _level_meta(bucket, prefix, lvl, anon)
+        meta = _level_meta(bucket, prefix, lvl, anon, args.region)
         levels_meta[lvl] = meta
         lvl_dir = os.path.join(local_root, str(lvl))
         os.makedirs(lvl_dir, exist_ok=True)
@@ -1227,7 +1247,9 @@ def main(
         if not os.path.exists(lpath):
             _write_local_json(lpath, meta["zarray"])
         try:
-            lvl_zattrs = _s3_read_json(bucket, f"{prefix}/{lvl}/.zattrs", anon)
+            lvl_zattrs = _s3_read_json(
+                bucket, f"{prefix}/{lvl}/.zattrs", anon, args.region,
+            )
             la = os.path.join(lvl_dir, ".zattrs")
             if not os.path.exists(la):
                 _write_local_json(la, lvl_zattrs)
@@ -1268,6 +1290,7 @@ def main(
         args=(bucket, prefix, local_root, levels_meta, bbox_zyx,
               multiscales, local_chunk_keys, anon, not args.no_remote_inventory, args.order,
               dl_queue, st, stop_evt),
+        kwargs={"region": args.region},
         daemon=True,
     )
     progress_thread = threading.Thread(
@@ -1308,7 +1331,7 @@ def main(
                     lvl, s3key, lpath, ckey = item
                     futures.add(pool.submit(
                         _download_one, bucket, s3key, lpath, anon, st,
-                        level=lvl, chunk_key=ckey,
+                        level=lvl, chunk_key=ckey, region=args.region,
                     ))
                 if futures:
                     completed, futures = wait(

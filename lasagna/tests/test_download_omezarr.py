@@ -231,6 +231,7 @@ def test_regional_s3_reaches_metadata_inventory_and_download_workers(
     assert any("_scanner" in name for name in thread_names)
     assert any("ThreadPoolExecutor" in name for name in thread_names)
 
+
 def test_stats_snapshots_noremote_sets_by_value():
     stats = dl.Stats()
     stats.noremote_keys = {0: {"0.0.0"}}
@@ -277,7 +278,7 @@ def test_scanner_remote_inventory_filters_missing_chunks(tmp_path, monkeypatch):
     q: queue.Queue = queue.Queue()
     listed_prefixes: list[str] = []
 
-    def fake_iter(_bucket, prefix, _anon):
+    def fake_iter(_bucket, prefix, _anon, _region=None):
         listed_prefixes.append(prefix)
         if prefix.endswith("/0."):
             yield "vol.zarr/0/0.0.1"
@@ -459,7 +460,7 @@ def test_remaining_download_estimate_counts_queued_404s_as_resolved():
 
 
 def test_remote_chunk_listing_ignores_metadata_and_non_chunk_keys(monkeypatch):
-    def fake_list(_bucket, _prefix, _anon):
+    def fake_list(_bucket, _prefix, _anon, _region=None):
         return [
             "root/0/.zarray",
             "root/0/.zattrs",
@@ -479,7 +480,7 @@ def test_remote_chunk_listing_ignores_metadata_and_non_chunk_keys(monkeypatch):
 def test_remote_chunk_listing_can_be_limited_to_expected_z_prefixes(monkeypatch):
     calls: list[str] = []
 
-    def fake_list(_bucket, prefix, _anon):
+    def fake_list(_bucket, prefix, _anon, _region=None):
         calls.append(prefix)
         if prefix.endswith("/1."):
             return ["root/0/1.0.0", "root/0/1.9.9"]

@@ -18,7 +18,7 @@ from typing import Any, Sequence
 
 from .catalog import VolumeRecord
 from .config import ManagerConfig
-from .prefetch import build_prefetch_request, volume_cache_root
+from .prefetch import build_prefetch_request, s3_access_policy, volume_cache_root
 from .snapshots import SnapshotRecord
 from .tmux import Tmux
 
@@ -393,10 +393,14 @@ def launch_inference(
             raise ValueError(f"volume {volume.selector!r} has no supported S3 origin")
         from lasagna.scripts.download_omezarr import initialize_download_source
 
+        source, region, anon = s3_access_policy(
+            volume.source_locator or volume.s3_url
+        )
         initialize_download_source(
             str(volume_cache_root(config, volume)),
-            volume.source_locator or volume.s3_url,
-            True,
+            source,
+            anon,
+            region,
         )
         generated_args = ("--download-workers", str(int(download_workers)))
     if snapshot.backend == "fiber3d":

@@ -281,10 +281,19 @@ def get_catalog(
     now = time.time() if now is None else now
     validated = float((cached.metadata if cached else {}).get("validated_unix", 0.0))
     stale = cached is None or now - validated >= config.catalog_max_age_seconds
-    if not force_refresh and (not stale or not allow_network):
+    if not force_refresh and not stale:
         if cached is None:
             raise FileNotFoundError("catalog is not cached; run 'las_manager fetch'")
         return cached
+    if not allow_network:
+        if cached is None:
+            raise FileNotFoundError("catalog is not cached; run 'las_manager fetch'")
+        reason = (
+            "catalog cache is stale and network refresh is disabled"
+            if stale else
+            "catalog refresh was requested but network refresh is disabled"
+        )
+        return CatalogCache(cached.document, cached.metadata, reason)
     headers = {"Accept-Encoding": "gzip", "User-Agent": "las_manager/0.1"}
     if cached:
         if cached.metadata.get("etag"):

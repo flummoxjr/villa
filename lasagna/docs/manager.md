@@ -1,9 +1,11 @@
 # `las_manager`
 
 `las_manager` is the shared orchestration CLI for Fiber 3D and Lasagna
-inference. It provides global configuration, open-data and snapshot discovery,
-prefetch, durable Fiber and Lasagna inference runs in tmux, portable inference
-provenance, and atomic Atlas staging/ingestion for both portable bundle forms.
+inference and training. It provides global configuration, Open Data and
+snapshot discovery, resumable remote transfer, cross-platform durable runs,
+portable inference provenance, and atomic Atlas staging/ingestion for both
+portable bundle forms. VC3D automation uses the versioned single-object
+`las_manager machine ACTION JSON` interface; human table output is not parsed.
 
 ## Configuration
 
@@ -28,6 +30,7 @@ snapshot_dirs = ["/ephemeral/me/fiber/runs"]
 cache_dir = "/ephemeral/me/las_manager_cache"
 output_dir = "/ephemeral/me/fiber_inferences"
 venv = "/home/me/.venv_las"
+cache_min_free_gib = 10.0
 params = ["--tile-size", "512", "--border", "32", "--overlap", "96", "--devices", "all"]
 ```
 
@@ -104,9 +107,18 @@ las_manager volume prefetch PHerc0332/20260411134726-2.400um-0.2m-78keV-masked.z
 ```
 
 The OME root is stored at
-`<cache_dir>/volumes/<sample>/<long_id>/`; inference reads its numbered group.
-Downloader `_download` metadata is retained, and the existing Lasagna
-downloader performs all listing, resume, and transfer work.
+`<cache_dir>/volumes/<sample>/<long_id>/<source-hash>/`; inference reads its
+numbered group. The source hash prevents a changed catalog origin from mixing
+bytes with an older origin. A legacy un-hashed directory is reused only when
+its `_download.source` exactly matches. Compressed objects are atomically
+published, advisory 404s preserve sparse-volume semantics, and failed remote
+listing falls back to GET/404 discovery.
+
+Transfers use a cross-process source/scale lease with PID, process creation
+time, UUID, and heartbeat. Concurrent runs wait and reuse completed objects;
+stale leases are reclaimed. Cancellation and the `cache_min_free_gib` floor
+stop scheduling without deleting valid chunks. Regional bounding boxes are
+always expressed in native L0 XYZ coordinates.
 
 Launch either backend with a stable snapshot and volume selector:
 
@@ -118,11 +130,11 @@ las_manager run ls
 las_manager tmux attach fiber-PHerc0332
 ```
 
-The command reserves a concise run directory, launches tmux, prints the path,
-and returns immediately. Inside tmux, prefetch completes before the GPU child
+The command reserves a concise run directory, launches a detached POSIX session
+or Windows process group, prints the path, and returns immediately. Tmux remains
+an optional Unix presentation backend. Prefetch completes before the GPU child
 starts, so downloader activity cannot collide with inference workers. Follow it
-with `las_manager run ls`, `las_manager tmux attach <run>`, or inspect
-`<run>/run.log`. `--no-prefetch` skips this up-front phase, initializes only the
+with `las_manager run ls` or inspect `<run>/run.log`. `--no-prefetch` skips this up-front phase, initializes only the
 local source descriptor, and leaves the backend's crop-aware on-demand
 downloading enabled during inference. `--download-workers` applies to either
 mode. An explicit backend `--no-download` after `--` still wins. Arguments
@@ -163,12 +175,12 @@ revision, and UUID identity remain in structured metadata. The layout is:
     ... generated OME-Zarrs ...
 ```
 
-`metadata.json` carries the immutable UUID, complete source and checkpoint
-identity, separate prefetch/inference/upload/Atlas lifecycle states, and private
-host details. `command.json` records the original and exact resolved argv plus
-the versioned prefetch request. The tmux wrapper tees inference output byte for
-byte to both `run.log` and its pane (including carriage-return progress), while
-prefetch output is logged before the child starts. It preserves the child exit code,
+Schema-v2 `metadata.json` carries the immutable UUID, run kind/backend,
+complete source and checkpoint identity, requested source mode/region, process
+identity, structured transfer progress, separate lifecycle states, and private
+host details. Legacy v1 inference records remain readable without destructive
+migration. `command.json` records the original and exact resolved argv,
+environment overlay, and versioned prefetch request. The runner preserves the child exit code,
 and atomically records `created`, `running`, `completed`, `failed`, or
 `interrupted`. `inference ls` reconciles stale active records without deleting
 artifacts. A zero child exit is accepted as completed only when
@@ -193,6 +205,35 @@ inference child can outlive a lost tmux wrapper; such a run remains visible in
 the durable inference list and log but correctly reports that no terminal can
 be reattached. Window tabs use the short `inf-<scroll>-<uuid4>` form rather
 than the full run name.
+
+## Training and automation
+
+Durable training uses tokenized argument vectors without shell evaluation:
+
+```bash
+python -m vesuvius.neural_tracing.fiber_trace_3d.train CONFIG
+python -m train_tifxyz --config CONFIG
+```
+
+The machine interface supports resume paths, device IDs, and
+`torch.distributed.run` process counts. Training configuration remains opaque:
+remote inputs must be supported directly by that backend config or point to a
+manager-prefetched path. The manager never rewrites training semantics or
+stores credentials.
+
+Automated inference must choose one remote source mode explicitly:
+
+- `on_demand`: metadata plus chunks requested by inference;
+- `region_prefetch`: an L0 XYZ box first, with on-demand misses allowed;
+- `full_prefetch`: finish the requested scale before inference and disable
+  backend downloads.
+
+Catalog records expose a fragment-free `sourceLocator`, a provenance-only
+`portableLocator` with `#vc-base-scale=N`, and coordinate space
+`sampleId/volumeId@LN`. Selector fragments are never sent to S3/HTTP. The
+public `vesuvius-challenge-open-data` bucket is forced to anonymous access so
+stale ambient AWS credentials cannot break it; non-public S3 continues to use
+the normal credential chain.
 
 ## Abbreviations and completion
 

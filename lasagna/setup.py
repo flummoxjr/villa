@@ -71,7 +71,7 @@ fit_service_requires = [
     "torch>=2.1",
     "zarr>=3.0,<4",
 ]
-downloader_requires = ["boto3>=1.28"]
+downloader_requires = ["boto3>=1.28", "psutil>=5.9"]
 preprocess_requires = [
     "numpy>=1.24",
     "opencv-python-headless>=4.8",

@@ -345,6 +345,11 @@ def _print_snapshot(index: int, record) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "machine":
+        # Deliberately bypass the human argparse/table layer: the bridge needs
+        # exactly one stable JSON envelope on stdout for every operation.
+        from .machine import main as machine_main
+        return machine_main(args_list[1:])
     try:
         inference_args: list[str] = []
         parse_list = list(args_list)

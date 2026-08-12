@@ -21,8 +21,12 @@ from lasagna.manager.completion import (
     canonical_executable, contextual_candidates, install_bash_completion, provider_id,
 )
 from lasagna.manager.config import ManagerConfig, initialize_config, load_config
+from lasagna.manager.machine import (
+    SCHEMA_VERSION as MACHINE_SCHEMA_VERSION, _public_run, _status,
+    _volume_payload, execute as machine_execute, main as machine_main,
+)
 from lasagna.manager.prefetch import (
-    build_prefetch_request, execute_prefetch_request, prefetch_volume,
+    _transfer_lease, build_prefetch_request, execute_prefetch_request, prefetch_volume,
     volume_cache_root,
 )
 from lasagna.manager.runner import main as runner_main
@@ -83,6 +87,7 @@ def test_config_init_round_trip_and_no_overwrite(tmp_path, monkeypatch):
     assert initialize_config() == path
     loaded = load_config()
     assert loaded.catalog_max_age_seconds == 3600
+    assert loaded.cache_min_free_gib == 10.0
     assert loaded.snapshot_dirs == ()
     assert loaded.atlas_dir == ""
     assert loaded.upload_staging_s3 == ""
@@ -121,6 +126,108 @@ def test_config_rclone_params_are_string_array(tmp_path):
     path.write_text('rclone_params = ["--transfers", 512]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="rclone_params must be an array of strings"):
         load_config(path)
+
+
+def test_machine_interface_always_emits_one_versioned_json_envelope(
+    tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.setattr("lasagna.manager.machine.load_config", lambda: configured(tmp_path))
+    assert machine_main(["definitely-unknown", "{}"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["schemaVersion"] == MACHINE_SCHEMA_VERSION
+    assert result["ok"] is False
+    assert result["error"]["kind"] == "unknown_action"
+
+
+def test_machine_status_reports_missing_runtime_as_unavailable(tmp_path):
+    result = _status(configured(tmp_path), None)
+    assert result["available"] is False
+    assert result["diagnostics"]["runtime"]["available"] is False
+    assert result["capabilities"]["availability"]["prefetch"]["available"] is False
+
+
+def test_machine_status_never_exposes_opaque_args_or_locator_queries(tmp_path):
+    secret = "manager-status-secret-value"
+    config = replace(
+        configured(tmp_path),
+        catalog_url=(
+            f"https://catalog-user:{secret}@example.invalid/catalog.json?token={secret}"
+        ),
+        open_data_bucket=(
+            f"s3://bucket-user:{secret}@private-bucket/root?X-Amz-Signature={secret}"
+        ),
+        upload_staging_s3=(
+            f"s3://upload-user:{secret}@private-upload/root?credential={secret}"
+        ),
+        params=("--future-token", secret),
+        rclone_params=("--header", f"Authorization: Bearer {secret}"),
+    )
+    result = _status(config, None)
+    encoded = json.dumps(result, sort_keys=True)
+    assert secret not in encoded
+    assert result["config"]["catalog_url"].endswith("?<redacted>")
+    assert "@" not in result["config"]["catalog_url"]
+    assert "@" not in result["config"]["open_data_bucket"]
+    assert result["config"]["paramsCount"] == 2
+    assert "params" not in result["config"]
+    assert "rclone_params" not in result["config"]
+
+
+def test_public_legacy_run_redacts_credentials_but_preserves_safe_selectors():
+    secret = "legacy-run-secret"
+    result = _public_run({
+        "source": {
+            "coordinate": {
+                "sourceLocator": "s3://bucket/volume.zarr?versionId=a%2Fb",
+            },
+            "volume": {
+                "catalog_metadata": {
+                    "url": f"https://user:{secret}@example.invalid/catalog?opaque={secret}",
+                    "last_refresh_error": (
+                        f"request failed at https://user:{secret}@example.invalid/"
+                        f"catalog?token={secret}"
+                    ),
+                },
+            },
+        },
+        "log_tail": [f"Authorization: Bearer {secret}"],
+    })
+    encoded = json.dumps(result, sort_keys=True)
+    assert secret not in encoded
+    assert result["source"]["coordinate"]["sourceLocator"].endswith(
+        "?versionId=a%2Fb"
+    )
+    assert result["log_tail"] == ["Authorization=<redacted>"]
+
+
+def test_training_ddp_command_is_tokenized_and_hashes_opaque_config(
+    tmp_path, monkeypatch,
+):
+    config = configured(tmp_path)
+    training = tmp_path / "train config.json"
+    training.write_text('{"future_training_field":{"opaque":true}}', encoding="utf-8")
+    resume = tmp_path / "resume checkpoint.pt"
+    resume.write_bytes(b"checkpoint")
+    monkeypatch.setattr("lasagna.manager.runs._start_detached", lambda *_args: 4242)
+    monkeypatch.setattr("lasagna.manager.runs._runtime_info", lambda *_args: {"python": "test"})
+    monkeypatch.setattr("lasagna.manager.runs._runtime_python", lambda *_args: Path(sys.executable))
+    run_dir = launch_training(
+        config, "fiber3d", training, resume=resume,
+        device_ids=("2", "3"), processes=2,
+        extra_args=("--future-flag", "value with spaces"),
+    )
+    command = json.loads((run_dir / "command.json").read_text(encoding="utf-8"))
+    metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert command["resolved_argv"][1:7] == [
+        "-m", "torch.distributed.run", "--nproc_per_node", "2", "-m",
+        "vesuvius.neural_tracing.fiber_trace_3d.train",
+    ]
+    assert command["resolved_argv"][-2:] == ["--future-flag", "value with spaces"]
+    assert command["environment"] == {"CUDA_VISIBLE_DEVICES": "2,3"}
+    assert metadata["schema_version"] == 2
+    assert metadata["training"]["config_sha256"] == hashlib.sha256(
+        training.read_bytes()
+    ).hexdigest()
 
 
 def test_command_unique_prefix_and_ambiguity():
@@ -308,6 +415,7 @@ def test_prefetch_rejects_query_selector_before_request_is_persistable(tmp_path)
     with pytest.raises(ValueError, match="unsupported") as raised:
         build_prefetch_request(volume, tmp_path / "cache", 1)
     assert query not in str(raised.value)
+
 
 def test_catalog_index_tolerates_explicit_null_shape():
     document = sample_catalog()
@@ -541,7 +649,12 @@ def test_catalog_never_networks_when_completion_style_cached_only(tmp_path, monk
     monkeypatch.setattr(catalog, "urlopen", lambda request, timeout: FakeResponse(body))
     get_catalog(config, force_refresh=True, now=100.0)
     monkeypatch.setattr(catalog, "urlopen", lambda *_args, **_kwargs: pytest.fail("network used"))
-    assert get_catalog(config, allow_network=False, now=999999.0).document["samples"]
+    cached = get_catalog(config, allow_network=False, now=999999.0)
+    assert cached.document["samples"]
+    assert cached.warning and "stale" in cached.warning
+    volumes = machine_execute("volumes", {"allowNetwork": False}, config)
+    assert volumes["stale"] is True
+    assert "network refresh is disabled" in volumes["warning"]
 
 
 def test_snapshot_roots_metadata_cache_and_selector(tmp_path):
@@ -638,14 +751,116 @@ def test_prefetch_reuses_downloader_and_root_convention(tmp_path, monkeypatch):
     )
     result = prefetch_volume(config, record, 2, workers=17, remote_inventory=False)
     assert result == volume_cache_root(config, record) / "2"
-    assert calls == [{
-        "source": record.s3_url,
+    assert len(calls) == 1
+    call = calls[0]
+    callback = call.pop("progress_callback")
+    cancel_check = call.pop("cancel_check")
+    assert callable(callback) is False
+    assert cancel_check is None
+    assert call == {
+        "source": record.source_locator,
         "dest": str(volume_cache_root(config, record)),
         "scales": [2],
+        "bbox_xyzxyz": None,
         "workers": 17,
-        "anon": True,
+        "anon": False,
+        "region": None,
         "remote_inventory": False,
-    }]
+        "order": "z",
+        "min_free_bytes": 10 * 1024 * 1024 * 1024,
+    }
+
+
+def test_prefetch_policy_is_anonymous_only_for_public_open_data(tmp_path):
+    public = index_volumes(CatalogCache(sample_catalog(), {"sha256": "digest"}))[0]
+    public = replace(public, selected_origin={
+        **public.selected_origin,
+        "access_roots": [{"type": "s3", "url":
+            "s3://vesuvius-challenge-open-data", "usage": "public-read"}],
+    })
+    public_request = build_prefetch_request(public, tmp_path / "public", 1)
+    assert public_request["anon"] is True
+    assert public_request["region"] is None
+
+    private_request = build_prefetch_request(
+        index_volumes(CatalogCache(sample_catalog(), {"sha256": "digest"}))[0],
+        tmp_path / "private", 1,
+    )
+    assert private_request["anon"] is False
+
+    assert _volume_payload(configured(tmp_path), public, 1)["anonymous"] is True
+    private = index_volumes(
+        CatalogCache(sample_catalog(), {"sha256": "digest"})
+    )[0]
+    assert _volume_payload(configured(tmp_path), private, 1)["anonymous"] is False
+
+
+def test_volume_cache_target_cannot_escape_through_catalog_ids_or_symlinks(
+    tmp_path,
+):
+    config = configured(tmp_path)
+    record = index_volumes(
+        CatalogCache(sample_catalog(), {"sha256": "digest"})
+    )[0]
+    with pytest.raises(ValueError, match="safe single path component"):
+        volume_cache_root(config, replace(record, long_id="../outside"))
+
+    cache = Path(config.cache_dir)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cache.mkdir()
+    try:
+        (cache / "volumes").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    with pytest.raises(ValueError, match="escapes the cache root"):
+        volume_cache_root(config, record)
+
+
+def test_prefetch_canonicalizes_regional_s3_and_forwards_region(tmp_path, monkeypatch):
+    record = index_volumes(CatalogCache(sample_catalog(), {"sha256": "digest"}))[0]
+    record = replace(record, selected_origin={
+        **record.selected_origin,
+        "access_roots": [{"type": "s3", "url": "s3+eu-west-2://private"}],
+    })
+    request = build_prefetch_request(record, tmp_path / "cache", 2)
+    assert request["source"].startswith("s3://private/")
+    assert request["region"] == "eu-west-2"
+    assert request["anon"] is False
+
+    calls = []
+    monkeypatch.setattr(
+        "lasagna.scripts.download_omezarr.download",
+        lambda **kwargs: calls.append(kwargs) or 0,
+    )
+    execute_prefetch_request(request)
+    assert calls[0]["region"] == "eu-west-2"
+
+
+def test_ownerless_fresh_lease_is_not_reclaimed():
+    from lasagna.manager.prefetch import _lease_is_stale
+
+    assert not _lease_is_stale(None, 100.0, ownerless_age=0.01)
+    assert _lease_is_stale(None, 100.0, ownerless_age=6.0)
+
+
+def test_transfer_lease_reclaims_dead_owner_and_removes_own_lock(tmp_path):
+    destination = tmp_path / "cache"
+    destination.mkdir()
+    source = "s3://vesuvius-challenge-open-data/example.zarr"
+    scale = 2
+    lease_hash = hashlib.sha256(f"{source}\n{scale}".encode()).hexdigest()[:24]
+    lease = destination / ".manager-leases" / f"scale-{scale}-{lease_hash}.lock"
+    lease.mkdir(parents=True)
+    (lease / "lease.json").write_text(json.dumps({
+        "uuid": "dead", "pid": 99999999, "heartbeatUnix": 1.0,
+    }), encoding="utf-8")
+    states = []
+    with _transfer_lease(destination, source, scale, progress=states.append):
+        owner = json.loads((lease / "lease.json").read_text(encoding="utf-8"))
+        assert owner["uuid"] != "dead"
+    assert not lease.exists()
+    assert any(value["state"] == "acquired" for value in states)
 
 
 class FakeTmux:
@@ -816,7 +1031,43 @@ def test_no_prefetch_delegates_downloads_to_backend(tmp_path, backend):
     assert command["prefetch"] is None
     assert metadata["lifecycle"]["prefetch"] == "skipped"
     cache_attrs = json.loads((volume_cache_root(config, volume) / ".zattrs").read_text())
-    assert cache_attrs["_download"] == {"source": volume.s3_url, "anon": True}
+    assert cache_attrs["_download"] == {"source": volume.source_locator, "anon": False}
+
+
+def test_on_demand_download_metadata_uses_shared_s3_access_policy(tmp_path):
+    config, snapshot = _snapshot_and_config(tmp_path)
+    base = index_volumes(CatalogCache(sample_catalog(), {"sha256": "digest"}))[0]
+    cases = (
+        (
+            replace(base, selected_origin={
+                **base.selected_origin,
+                "access_roots": [{"type": "s3", "url":
+                    "s3://vesuvius-challenge-open-data"}],
+            }),
+            {"anon": True},
+        ),
+        (
+            replace(base, selected_origin={
+                **base.selected_origin,
+                "access_roots": [{"type": "s3", "url":
+                    "s3+eu-west-2://private-volume-bucket"}],
+            }),
+            {"anon": False, "region": "eu-west-2"},
+        ),
+    )
+    for volume, expected_policy in cases:
+        run_dir = launch_inference(
+            config, snapshot, volume, 1,
+            original_argv=["inference", "run"], source_mode="on_demand",
+            tmux=FakeTmux(),
+        )
+        assert json.loads(
+            (volume_cache_root(config, volume) / ".zattrs").read_text()
+        )["_download"] == {
+            "source": volume.source_locator.replace("s3+eu-west-2://", "s3://"),
+            **expected_policy,
+        }
+        assert json.loads((run_dir / "command.json").read_text())["prefetch"] is None
 
 
 def test_no_prefetch_respects_explicit_backend_no_download(tmp_path):
@@ -1236,6 +1487,7 @@ def test_v1_inference_record_is_read_without_destructive_migration(tmp_path):
     assert records[0][1].get("kind", "inference") == "inference"
     assert metadata_path.read_bytes() == before
 
+
 def test_runner_captures_log_and_failed_exit(tmp_path):
     run_dir = tmp_path / "run with spaces"
     atomic_json(run_dir / "metadata.json", {
@@ -1284,8 +1536,11 @@ def test_runner_prefetches_before_inference_and_preserves_options(tmp_path, monk
         "anon": True, "remote_inventory": False,
     }
 
-    def fake_prefetch(value):
+    def fake_prefetch(value, *, progress=None, cancelled=None):
         assert value == request
+        assert cancelled is not None and not cancelled()
+        assert progress is not None
+        progress({"phase": "download", "state": "running", "objectsDownloaded": 1})
         print("prefetch stdout progress", flush=True)
         print("prefetch stderr progress", file=sys.stderr, flush=True)
         marker.write_text("ready", encoding="utf-8")
@@ -1307,6 +1562,7 @@ def test_runner_prefetches_before_inference_and_preserves_options(tmp_path, monk
     assert metadata["status"] == "completed"
     assert metadata["lifecycle"]["prefetch"] == "completed"
     assert metadata["prefetch"]["error"] is None
+    assert metadata["transfer_progress"]["objectsDownloaded"] == 1
     log = (run_dir / "run.log").read_text()
     assert "prefetch stdout progress" in log
     assert "prefetch stderr progress" in log
@@ -1314,6 +1570,45 @@ def test_runner_prefetches_before_inference_and_preserves_options(tmp_path, monk
     captured = capfd.readouterr()
     assert "prefetch stdout progress" in captured.out
     assert "prefetch stderr progress" in captured.err
+
+
+def test_prefetch_completion_preserves_structured_transfer_counters(tmp_path, monkeypatch):
+    events = []
+
+    def fake_download(**kwargs):
+        kwargs["progress_callback"]({
+            "phase": "download",
+            "state": "completed",
+            "objectsScanned": 1,
+            "objectsDownloaded": 1,
+            "bytesDownloaded": 761344,
+            "inventoryFallback": True,
+            "activePrefix": "PHerc0172/volumes/example.zarr/5/",
+        })
+        return 0
+
+    monkeypatch.setattr("lasagna.scripts.download_omezarr.download", fake_download)
+    result = execute_prefetch_request({
+        "version": 1,
+        "source": "s3://vesuvius-challenge-open-data/PHerc0172/volumes/example.zarr",
+        "destination": str(tmp_path / "cache"),
+        "scale": 5,
+        "workers": 1,
+        "anon": True,
+        "remote_inventory": False,
+    }, progress=events.append)
+
+    assert result == tmp_path / "cache" / "5"
+    assert events[-1] == {
+        "phase": "prefetch",
+        "state": "completed",
+        "scale": 5,
+        "objectsScanned": 1,
+        "objectsDownloaded": 1,
+        "bytesDownloaded": 761344,
+        "inventoryFallback": True,
+        "activePrefix": "PHerc0172/volumes/example.zarr/5/",
+    }
 
 
 def test_runner_prefetch_failure_never_starts_inference(tmp_path, monkeypatch):
@@ -1329,7 +1624,7 @@ def test_runner_prefetch_failure_never_starts_inference(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(
         "lasagna.manager.runner.execute_prefetch_request",
-        lambda _request: (_ for _ in ()).throw(RuntimeError("download exploded")),
+        lambda _request, **_kwargs: (_ for _ in ()).throw(RuntimeError("download exploded")),
     )
 
     assert runner_main([str(run_dir)]) == 1
