@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFutureWatcher>
@@ -42,6 +43,7 @@
 #include "OpenDataSampleProject.hpp"
 #include "OpenDataSegmentCache.hpp"
 #include "SeedingWidget.hpp"
+#include "SpiralController.hpp"
 #include "SegmentationCommandHandler.hpp"
 #include "SurfacePanelController.hpp"
 #include "CommandLineToolRunner.hpp"
@@ -112,6 +114,12 @@ AgentBridgeServer::AgentBridgeServer(CWindow* window, QObject* parent)
     }
 
     subscribeJobSignals();
+    if (_window && _window->_spiralController) {
+        connect(_window->_spiralController.get(), &SpiralController::structuredEvent,
+                this, [this](const QJsonObject& event) {
+                    broadcastNotification(QStringLiteral("spiral.event"), event);
+                });
+    }
 }
 
 
@@ -151,11 +159,16 @@ bool AgentBridgeServer::listen(const QString& serverName)
     }
 
     if (!_server->listen(serverName)) {
+        const QString firstError = _server->errorString();
         // No live server answered, but the endpoint still refused: a stale socket
         // file from a crashed run. Remove once and retry.
         QLocalServer::removeServer(serverName);
-        if (!_server->listen(serverName))
+        if (!_server->listen(serverName)) {
+            qWarning().noquote()
+                << QStringLiteral("Agent bridge listen failed for '%1': first=%2 retry=%3")
+                       .arg(serverName, firstError, _server->errorString());
             return false;
+        }
     }
 
     // Publish this process into the discovery registry so an MCP server can
@@ -694,6 +707,7 @@ void AgentBridgeServer::registerHandlers()
     registerJobHandlers();
 
     registerLasagnaHandlers();
+    registerSpiralHandlers();
     registerAtlasHandlers();
     registerFiberHandlers();
     registerSeedingHandlers();

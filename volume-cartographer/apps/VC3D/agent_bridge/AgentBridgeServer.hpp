@@ -81,6 +81,7 @@ private:
     void registerWrapHandlers();
     void registerJobHandlers();
     void registerLasagnaHandlers();
+    void registerSpiralHandlers();
     void registerAtlasHandlers();
     void registerFiberHandlers();
     void registerPointsHandlers();
@@ -235,6 +236,28 @@ private:
         bool select,
         const QJsonObject& managedSource = {});
     QJsonObject handleWorkspaceSwitch(const QJsonValue& params);
+    // Application-lifetime Spiral controller RPCs.
+    QJsonObject handleSpiralStatus(const QJsonValue& params);
+    QJsonObject handleSpiralProfiles(const QJsonValue& params);
+    QJsonObject handleSpiralConnect(const QJsonValue& params);
+    QJsonObject handleSpiralDisconnect(const QJsonValue& params);
+    QJsonObject handleSpiralReconnect(const QJsonValue& params);
+    QJsonObject handleSpiralConfiguration(const QJsonValue& params);
+    QJsonObject handleSpiralDataset(const QJsonValue& params);
+    QJsonObject handleSpiralEvents(const QJsonValue& params);
+    QJsonObject handleSpiralOperationStatus(const QJsonValue& params);
+    QJsonObject handleSpiralOperationCancel(const QJsonValue& params);
+    QJsonObject handleSpiralRebuild(const QJsonValue& params);
+    QJsonObject handleSpiralRun(const QJsonValue& params);
+    QJsonObject handleSpiralStop(const QJsonValue& params);
+    QJsonObject handleSpiralPreviewExport(const QJsonValue& params);
+    QJsonObject handleSpiralCheckpointSave(const QJsonValue& params);
+    QJsonObject handleSpiralCheckpointDownload(const QJsonValue& params);
+    QJsonObject handleSpiralCheckpointLoad(const QJsonValue& params);
+    QJsonObject handleSpiralInputUpload(const QJsonValue& params);
+    QJsonObject handleSpiralInputRemove(const QJsonValue& params);
+    QJsonObject handleSpiralInputsCommit(const QJsonValue& params);
+    class SpiralController* spiralController() const;
     // Atlas RPCs.
     QJsonObject handleAtlasOpen(const QJsonValue& params);
     QJsonObject handleAtlasStatus(const QJsonValue& params);
