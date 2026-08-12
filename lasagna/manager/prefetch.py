@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from typing import Callable
+from urllib.parse import urlsplit
 import uuid
 
 from .catalog import (
@@ -24,6 +25,43 @@ from .config import ManagerConfig
 PREFETCH_REQUEST_VERSION = 2
 _LEASE_STALE_SECONDS = 120.0
 _LEASE_HEARTBEAT_SECONDS = 5.0
+_LEASE_PUBLISH_GRACE_SECONDS = 5.0
+_PUBLIC_OPEN_DATA_BUCKET = "vesuvius-challenge-open-data"
+
+
+def _canonical_s3_source(source: str) -> tuple[str, str | None]:
+    """Return a downloader-compatible S3 URI and its explicit region."""
+    source = source.split("#", 1)[0]
+    validate_s3_locator(source)
+    if source.startswith("s3://"):
+        return source, None
+    if source.startswith("s3+"):
+        scheme_end = source.find("://")
+        if scheme_end <= 3:
+            raise ValueError("prefetch source has an invalid regional S3 URL")
+        region = source[3:scheme_end]
+        if not region or any(
+            character not in "abcdefghijklmnopqrstuvwxyz0123456789-"
+            for character in region
+        ):
+            raise ValueError("prefetch source has an invalid S3 region")
+        return "s3://" + source[scheme_end + 3:], region
+    raise ValueError("prefetch source must be an S3 URL")
+
+
+def _s3_bucket(source: str) -> str:
+    canonical, _ = _canonical_s3_source(source)
+    return urlsplit(canonical).netloc
+
+
+def s3_access_policy(source: str) -> tuple[str, str | None, bool]:
+    """Canonicalize an S3 source and select its credential policy.
+
+    Only the configured Vesuvius Open Data bucket is forced anonymous. Other
+    buckets intentionally retain boto3's normal credential-chain behavior.
+    """
+    canonical, region = _canonical_s3_source(source)
+    return canonical, region, _s3_bucket(canonical) == _PUBLIC_OPEN_DATA_BUCKET
 
 
 def _atomic_lease_json(path: Path, value: dict[str, object]) -> None:
@@ -79,9 +117,10 @@ def _read_lease(path: Path) -> dict[str, object] | None:
         return None
 
 
-def _lease_is_stale(owner: dict[str, object] | None, now: float) -> bool:
+def _lease_is_stale(owner: dict[str, object] | None, now: float,
+                    ownerless_age: float | None = None) -> bool:
     if owner is None:
-        return True
+        return ownerless_age is None or ownerless_age > _LEASE_PUBLISH_GRACE_SECONDS
     heartbeat = owner.get("heartbeatUnix")
     if not isinstance(heartbeat, (int, float)) or now - float(heartbeat) > _LEASE_STALE_SECONDS:
         return True
@@ -121,7 +160,11 @@ def _transfer_lease(
         except FileExistsError:
             now = time.time()
             existing = _read_lease(lease_path)
-            if _lease_is_stale(existing, now):
+            try:
+                ownerless_age = max(0.0, now - lease_path.stat().st_mtime)
+            except OSError:
+                continue
+            if _lease_is_stale(existing, now, ownerless_age):
                 stale_path = lease_root / f".{lease_path.name}.stale.{uuid.uuid4()}"
                 try:
                     os.replace(lease_path, stale_path)
@@ -271,13 +314,16 @@ def build_prefetch_request(
             raise ValueError("bbox_xyzxyz must contain six integer L0 coordinates")
         if any(bbox_xyzxyz[index] >= bbox_xyzxyz[index + 3] for index in range(3)):
             raise ValueError("bbox_xyzxyz minima must be smaller than maxima")
+    source, region, anon = s3_access_policy(volume.source_locator or volume.s3_url)
+    validate_downloadable_s3_prefix(source)
     return {
         "version": PREFETCH_REQUEST_VERSION,
-        "source": volume.source_locator or volume.s3_url,
+        "source": source,
+        "region": region,
         "destination": str(destination),
         "scale": int(scale),
         "workers": int(workers),
-        "anon": True,
+        "anon": anon,
         "remote_inventory": bool(remote_inventory),
         "bbox_xyzxyz": list(bbox_xyzxyz) if bbox_xyzxyz is not None else None,
         "order": order,
@@ -298,20 +344,29 @@ def execute_prefetch_request(
     scale = request.get("scale")
     workers = request.get("workers")
     anon = request.get("anon")
+    region = request.get("region")
     remote_inventory = request.get("remote_inventory")
     bbox_value = request.get("bbox_xyzxyz")
     order = request.get("order", "z")
     min_free_gib = request.get("min_free_gib", 0.0)
-    if not isinstance(source, str) or not source.startswith("s3://"):
+    if not isinstance(source, str):
         raise ValueError("prefetch source must be an S3 URL")
+    source, source_region = _canonical_s3_source(source)
+    validate_downloadable_s3_prefix(source)
+    if region is None:
+        region = source_region
+    if region is not None and (not isinstance(region, str) or not region):
+        raise ValueError("prefetch region must be a non-empty string when supplied")
     if not isinstance(destination_value, str) or not destination_value:
         raise ValueError("prefetch destination must be a non-empty path")
     if not isinstance(scale, int) or isinstance(scale, bool) or scale < 0:
         raise ValueError("prefetch scale must be a non-negative integer")
     if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
         raise ValueError("prefetch workers must be a positive integer")
-    if anon is not True:
-        raise ValueError("managed open-data prefetch must use anonymous S3 access")
+    if not isinstance(anon, bool):
+        raise ValueError("prefetch anon must be boolean")
+    if _s3_bucket(source) == _PUBLIC_OPEN_DATA_BUCKET and not anon:
+        raise ValueError("public Open Data prefetch must use anonymous S3 access")
     if not isinstance(remote_inventory, bool):
         raise ValueError("prefetch remote_inventory must be boolean")
     if bbox_value is not None and (
@@ -355,6 +410,7 @@ def execute_prefetch_request(
             bbox_xyzxyz=tuple(bbox_value) if bbox_value is not None else None,
             workers=workers,
             anon=anon,
+            region=region,
             remote_inventory=remote_inventory,
             order=str(order),
             progress_callback=report_transfer if progress else None,

@@ -43,8 +43,47 @@ def test_noremote_cache_valid_load_and_atomic_empty_save(tmp_path):
     assert dl._load_noremote(str(tmp_path), [0]) == {0: {"0.0.1", "0.0.2"}}
 
     dl._save_noremote(str(tmp_path), {0: set()})
-    assert json.loads(cache.read_text(encoding="utf-8")) == []
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    assert saved == {"schemaVersion": 2, "entries": {}}
     assert list(cache.parent.glob("0.noremote.json.tmp.*")) == []
+
+
+def test_stale_legacy_noremote_cache_is_advisory_and_revalidated(
+    tmp_path, monkeypatch, capsys,
+):
+    cache = tmp_path / ".dl_cache" / "0.noremote.json"
+    cache.parent.mkdir()
+    cache.write_text('["0.0.1"]\n', encoding="utf-8")
+    dl.os.utime(cache, (100.0, 100.0))
+    monkeypatch.setattr(dl.time, "time", lambda: 100.0 + dl._NOREMOTE_MAX_AGE_SECONDS + 1)
+    assert dl._load_noremote(str(tmp_path), [0]) == {0: set()}
+    assert "expired advisory noremote entries" in capsys.readouterr().err
+
+
+def test_noremote_replay_does_not_renew_observation_time(tmp_path, monkeypatch, capsys):
+    cache = tmp_path / ".dl_cache" / "0.noremote.json"
+    monkeypatch.setattr(dl.time, "time", lambda: 100.0)
+    dl._save_noremote(str(tmp_path), {0: {"0.0.1"}})
+    assert json.loads(cache.read_text(encoding="utf-8"))["entries"] == {"0.0.1": 100.0}
+
+    monkeypatch.setattr(dl.time, "time", lambda: 200.0)
+    assert dl._load_noremote(str(tmp_path), [0]) == {0: {"0.0.1"}}
+    dl._save_noremote(str(tmp_path), {0: {"0.0.1"}})
+    assert json.loads(cache.read_text(encoding="utf-8"))["entries"] == {"0.0.1": 100.0}
+
+    monkeypatch.setattr(
+        dl.time, "time", lambda: 100.0 + dl._NOREMOTE_MAX_AGE_SECONDS + 1,
+    )
+    assert dl._load_noremote(str(tmp_path), [0]) == {0: set()}
+    assert "expired advisory noremote entries" in capsys.readouterr().err
+    # If the ensuing GET re-observes the same 404, saving that active set must
+    # start a new advisory lifetime rather than retaining the expired one.
+    observed_again = 100.0 + dl._NOREMOTE_MAX_AGE_SECONDS + 1
+    dl._save_noremote(str(tmp_path), {0: {"0.0.1"}})
+    assert json.loads(cache.read_text(encoding="utf-8"))["entries"] == {
+        "0.0.1": observed_again,
+    }
+    assert dl._load_noremote(str(tmp_path), [0]) == {0: {"0.0.1"}}
 
 
 def test_noremote_atomic_replace_failure_keeps_old_cache(tmp_path, monkeypatch, capsys):
@@ -95,12 +134,127 @@ def test_download_rejects_non_positive_worker_count():
         dl.download("s3://bucket/volume.zarr", "volume.zarr", workers=0)
 
 
+@pytest.mark.parametrize(
+    "query",
+    ("versionId=a%2Fb&order=1+2", "X-Amz-Signature=must-not-appear"),
+)
+def test_s3_query_is_rejected_without_entering_keys_or_errors(query):
+    with pytest.raises(ValueError, match="unsupported") as raised:
+        dl._parse_s3_uri(f"s3://bucket/path/volume.zarr?{query}")
+    assert query not in str(raised.value)
+
+
+def test_download_source_rejects_query_before_persisting_metadata(tmp_path):
+    query = "versionId=must-not-be-ignored"
+    with pytest.raises(ValueError, match="unsupported") as raised:
+        dl.initialize_download_source(
+            str(tmp_path), f"s3://bucket/volume.zarr?{query}", True,
+        )
+    assert query not in str(raised.value)
+    assert not (tmp_path / ".zattrs").exists()
+
+
+def test_regional_s3_reaches_metadata_inventory_and_download_workers(
+    tmp_path, monkeypatch,
+):
+    region = "eu-west-2"
+    root_attrs = {
+        "multiscales": [{
+            "datasets": [{
+                "path": "0",
+                "coordinateTransformations": [{"type": "scale", "scale": [1, 1, 1]}],
+            }],
+        }],
+    }
+    objects = {
+        "vol.zarr/.zgroup": json.dumps({"zarr_format": 2}).encode(),
+        "vol.zarr/.zattrs": json.dumps(root_attrs).encode(),
+        "vol.zarr/0/.zarray": json.dumps({
+            "shape": [1, 1, 1], "chunks": [1, 1, 1],
+            "dimension_separator": ".",
+        }).encode(),
+        "vol.zarr/0/.zattrs": b"{}",
+        "vol.zarr/0/0.0.0": b"chunk",
+    }
+    client_calls: list[tuple[str, bool, str | None]] = []
+
+    class Body:
+        def __init__(self, value):
+            self.value = value
+
+        def read(self):
+            return self.value
+
+    class Paginator:
+        def paginate(self, *, Bucket, Prefix, Delimiter=None):
+            assert Bucket == "regional-bucket"
+            if Delimiter == "/":
+                return [{"CommonPrefixes": [{"Prefix": "vol.zarr/0/"}]}]
+            return [{
+                "Contents": [
+                    {"Key": key} for key in objects
+                    if key.startswith(Prefix)
+                ],
+            }]
+
+    class Client:
+        def get_object(self, *, Bucket, Key):
+            assert Bucket == "regional-bucket"
+            return {"Body": Body(objects[Key])}
+
+        def head_object(self, *, Bucket, Key):
+            assert Bucket == "regional-bucket"
+            assert Key in objects
+            return {}
+
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return Paginator()
+
+    client = Client()
+
+    def get_client(anon, region=None):
+        client_calls.append((threading.current_thread().name, anon, region))
+        return client
+
+    monkeypatch.setattr(dl, "_get_s3_client", get_client)
+    destination = tmp_path / "regional.zarr"
+    assert dl.download(
+        "s3://regional-bucket/vol.zarr", str(destination),
+        scales=[0], bbox_xyzxyz=(0, 0, 0, 1, 1, 1), workers=1,
+        anon=False, region=region,
+    ) == 0
+    assert (destination / "0" / "0.0.0").read_bytes() == b"chunk"
+    assert {value for _thread, _anon, value in client_calls} == {region}
+    thread_names = {thread for thread, _anon, _region in client_calls}
+    assert "MainThread" in thread_names
+    assert any("_scanner" in name for name in thread_names)
+    assert any("ThreadPoolExecutor" in name for name in thread_names)
+
 def test_stats_snapshots_noremote_sets_by_value():
     stats = dl.Stats()
     stats.noremote_keys = {0: {"0.0.0"}}
     snapshot = stats.snapshot_noremote()
     stats.add_noremote(0, "0.0.1")
     assert snapshot == {0: {"0.0.0"}}
+
+
+def test_structured_progress_exposes_inventory_fallback_and_rates():
+    stats = dl.Stats()
+    stats.inc(
+        total_chunks=8, scanned=5, local=2, remote=3, downloaded=1,
+        bytes_downloaded=4096, inventory_total=2, inventory_done=1,
+        inventory_objects=7, inventory_failed=1,
+    )
+    stats.set_inventory_prefix("volume/0/4.")
+    payload = dl._structured_progress(stats.snapshot())
+    assert payload["phase"] == "inventory"
+    assert payload["objectsTotal"] == 8
+    assert payload["objectsCached"] == 2
+    assert payload["objectsDownloaded"] == 1
+    assert payload["bytesDownloaded"] == 4096
+    assert payload["inventoryFallback"] is True
+    assert payload["activePrefix"] == "volume/0/4."
 
 
 def _drain_chunk_keys(q: queue.Queue) -> list[str]:
@@ -231,6 +385,60 @@ def test_scanner_uses_cached_missing_only_without_remote_inventory(tmp_path):
     assert snap["remote"] == 7
     assert snap["missing_remote"] == 1
     assert "0.0.1" not in _drain_chunk_keys(q)
+
+
+def test_scanner_failure_is_terminal_and_cannot_strand_queue_drain(
+    tmp_path, monkeypatch, capsys,
+):
+    stats = dl.Stats()
+    work: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    monkeypatch.setattr(
+        dl, "_scanner_impl",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("injected scanner failure")
+        ),
+    )
+    scanner = threading.Thread(
+        target=dl._scanner,
+        args=(
+            "bucket", "volume.zarr", str(tmp_path), {}, None, {}, {}, True,
+            True, "z", work, stats, stop,
+        ),
+    )
+    scanner.start()
+    scanner.join(timeout=1.0)
+    assert not scanner.is_alive()
+    snapshot = stats.snapshot()
+    assert snapshot["scan_done"] is True
+    assert snapshot["failed"] == 1
+    assert snapshot["inventory_failed"] == 1
+    assert work.empty()
+    assert "remote inventory scanner failed (RuntimeError)" in capsys.readouterr().err
+
+
+def test_non_botocore_inventory_error_falls_back_to_get_discovery(
+    tmp_path, monkeypatch,
+):
+    stats = dl.Stats()
+    work: queue.Queue = queue.Queue()
+
+    def fail_listing(*_args, **_kwargs):
+        raise OSError("temporary resolver failure")
+        yield  # pragma: no cover - keep this a generator
+
+    monkeypatch.setattr(dl, "_s3_iter_objects", fail_listing)
+    dl._scanner(
+        "bucket", "volume.zarr", str(tmp_path),
+        {0: {"shape": (1, 1, 1), "chunks": (1, 1, 1), "dim_sep": "."}},
+        None, {0: [1.0, 1.0, 1.0]}, {0: set()}, True, True, "z",
+        work, stats, threading.Event(),
+    )
+    snapshot = stats.snapshot()
+    assert snapshot["scan_done"] is True
+    assert snapshot["inventory_failed"] == 1
+    assert snapshot["remote"] == 1
+    assert _drain_chunk_keys(work) == ["0.0.0"]
 
 
 def test_remaining_download_estimate_counts_queued_404s_as_resolved():

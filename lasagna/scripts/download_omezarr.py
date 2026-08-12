@@ -30,11 +30,14 @@ import math
 import os
 import queue
 import random
+import shutil
 import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from typing import Callable
+from urllib.parse import urlsplit
 
 import boto3
 import botocore.config
@@ -47,8 +50,6 @@ from botocore import UNSIGNED
 # ---------------------------------------------------------------------------
 
 _thread_local = threading.local()
-
-
 def _get_s3_client(anon: bool, region: str | None = None):
     """Return a boto3 S3 client local to the calling thread.
 
@@ -76,11 +77,17 @@ def _get_s3_client(anon: bool, region: str | None = None):
 
 def _parse_s3_uri(uri: str) -> tuple[str, str]:
     """Split 's3://bucket/key/path' into ('bucket', 'key/path')."""
-    if not uri.startswith("s3://"):
-        raise ValueError(f"not an S3 URI: {uri}")
-    rest = uri[5:]
-    idx = rest.index("/")
-    return rest[:idx], rest[idx + 1:].rstrip("/")
+    parsed = urlsplit(uri.split("#", 1)[0])
+    if parsed.scheme != "s3" or not parsed.netloc or "@" in parsed.netloc:
+        raise ValueError("invalid S3 URI")
+    if parsed.query:
+        raise ValueError(
+            "S3 query parameters are unsupported for OME-Zarr prefix access"
+        )
+    key = parsed.path.lstrip("/").rstrip("/")
+    if not key:
+        raise ValueError("S3 URI must include an object prefix")
+    return parsed.netloc, key
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +96,7 @@ def _parse_s3_uri(uri: str) -> tuple[str, str]:
 
 _RATE_WINDOW = 10.0  # seconds for rolling speed average
 _REMOTE_INVENTORY_Z_PREFIX_LIMIT = 256
+_NOREMOTE_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 class Stats:
@@ -207,6 +215,33 @@ def _noremote_path(local_root: str, level: int) -> str:
     return os.path.join(local_root, ".dl_cache", f"{level}.noremote.json")
 
 
+def _decode_noremote_entries(value: object, legacy_observed_at: float) -> dict[str, float]:
+    if isinstance(value, list):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("expected a JSON list containing only string chunk keys")
+        return {key: legacy_observed_at for key in value}
+    if not isinstance(value, dict):
+        raise ValueError("expected a legacy list or versioned advisory cache")
+    if (
+        value.get("schemaVersion") == 1
+        and isinstance(value.get("observedAtUnix"), (int, float))
+        and isinstance(value.get("keys"), list)
+    ):
+        keys = value["keys"]
+        if any(not isinstance(key, str) for key in keys):
+            raise ValueError("expected a JSON list containing only string chunk keys")
+        return {key: float(value["observedAtUnix"]) for key in keys}
+    if value.get("schemaVersion") == 2 and isinstance(value.get("entries"), dict):
+        entries = value["entries"]
+        if any(
+            not isinstance(key, str) or not isinstance(observed, (int, float))
+            for key, observed in entries.items()
+        ):
+            raise ValueError("expected string chunk keys with numeric observation times")
+        return {key: float(observed) for key, observed in entries.items()}
+    raise ValueError("expected a legacy list or versioned advisory cache")
+
+
 def _load_noremote(local_root: str, levels: list[int]) -> dict[int, set[str]]:
     result: dict[int, set[str]] = {}
     for lvl in levels:
@@ -215,9 +250,19 @@ def _load_noremote(local_root: str, levels: list[int]) -> dict[int, set[str]]:
             try:
                 with open(p, encoding="utf-8") as f:
                     loaded = json.load(f)
-                if not isinstance(loaded, list) or any(not isinstance(key, str) for key in loaded):
-                    raise ValueError("expected a JSON list containing only string chunk keys")
-                result[lvl] = set(loaded)
+                entries = _decode_noremote_entries(loaded, os.path.getmtime(p))
+                now = time.time()
+                fresh = {
+                    key for key, observed_at in entries.items()
+                    if now - observed_at <= _NOREMOTE_MAX_AGE_SECONDS
+                }
+                if len(fresh) != len(entries):
+                    print(
+                        f"WARNING: ignoring expired advisory noremote entries "
+                        f"for level {lvl} at {p}",
+                        file=sys.stderr,
+                    )
+                result[lvl] = fresh
             except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
                 print(
                     f"WARNING: ignoring invalid noremote cache for level {lvl} at {p}: {exc}",
@@ -233,10 +278,31 @@ def _save_noremote(local_root: str, noremote: dict[int, set[str]]) -> None:
     for lvl, keys in noremote.items():
         p = _noremote_path(local_root, lvl)
         os.makedirs(os.path.dirname(p), exist_ok=True)
+        existing: dict[str, float] = {}
+        try:
+            with open(p, encoding="utf-8") as current:
+                existing = _decode_noremote_entries(
+                    json.load(current), os.path.getmtime(p),
+                )
+        except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+        now = time.time()
+        entries = {
+            key: (
+                existing[key]
+                if key in existing
+                and now - existing[key] <= _NOREMOTE_MAX_AGE_SECONDS
+                else now
+            )
+            for key in sorted(keys)
+        }
         tmp = f"{p}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
         try:
             with open(tmp, "x", encoding="utf-8") as f:
-                json.dump(sorted(keys), f)
+                json.dump({
+                    "schemaVersion": 2,
+                    "entries": entries,
+                }, f, sort_keys=True)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -611,9 +677,19 @@ def _chunk_key_from_s3_object(obj_key: str, level_prefix: str, dim_sep: str) -> 
     return rel
 
 
-def _queue_item(download_queue: queue.Queue, item: _ChunkItem) -> None:
+def _queue_item(
+    download_queue: queue.Queue,
+    item: _ChunkItem,
+    stop_event: threading.Event | None = None,
+) -> bool:
     lvl, _iz, _iy, _ix, s3key, lpath, ckey = item
-    download_queue.put((lvl, s3key, lpath, ckey))
+    while stop_event is None or not stop_event.is_set():
+        try:
+            download_queue.put((lvl, s3key, lpath, ckey), timeout=0.2)
+            return True
+        except queue.Full:
+            continue
+    return False
 
 
 def _account_without_remote_inventory(
@@ -621,8 +697,11 @@ def _account_without_remote_inventory(
     local_keys: set[str],
     download_queue: queue.Queue,
     stats: Stats,
+    stop_event: threading.Event | None = None,
 ) -> None:
     for item in items:
+        if stop_event is not None and stop_event.is_set():
+            break
         lvl, _iz, _iy, _ix, _s3key, _lpath, ckey = item
         if ckey in local_keys:
             stats.inc(scanned=1, local=1)
@@ -630,14 +709,14 @@ def _account_without_remote_inventory(
             stats.inc(scanned=1, missing_remote=1)
         else:
             stats.inc(scanned=1, remote=1)
-            _queue_item(download_queue, item)
+            _queue_item(download_queue, item, stop_event)
 
 
 # ---------------------------------------------------------------------------
 # Scanner thread
 # ---------------------------------------------------------------------------
 
-def _scanner(
+def _scanner_impl(
     bucket: str,
     prefix: str,
     local_root: str,
@@ -686,6 +765,7 @@ def _scanner(
                 local_chunk_keys.get(lvl, set()),
                 download_queue,
                 stats,
+                stop_event,
             )
         stats.scan_done = True
         return
@@ -758,10 +838,11 @@ def _scanner(
                     found.add(ckey)
                     stats.discard_noremote(lvl, ckey)
                     stats.inc(scanned=1, remote=1)
-                    _queue_item(download_queue, nonlocal_by_key[ckey])
-            except botocore.exceptions.ClientError as e:
+                    _queue_item(download_queue, nonlocal_by_key[ckey], stop_event)
+            except Exception as e:
                 print(
-                    f"\n  WARN: could not list {list_prefix} ({e}); using GET/404 discovery",
+                    f"\n  WARN: could not list {list_prefix} "
+                    f"({type(e).__name__}); using GET/404 discovery",
                     file=sys.stderr,
                 )
                 stats.inc(inventory_failed=1)
@@ -772,7 +853,7 @@ def _scanner(
                         stats.inc(scanned=1, missing_remote=1)
                     else:
                         stats.inc(scanned=1, remote=1)
-                        _queue_item(download_queue, item)
+                        _queue_item(download_queue, item, stop_event)
             else:
                 if stop_event.is_set():
                     continue
@@ -786,6 +867,42 @@ def _scanner(
                 stats.set_inventory_prefix("")
 
     stats.scan_done = True
+
+
+def _scanner(
+    bucket: str,
+    prefix: str,
+    local_root: str,
+    levels_meta: dict[int, dict],
+    bbox_zyx_level0: tuple[int, int, int, int, int, int] | None,
+    multiscales: dict[int, list[float]],
+    local_chunk_keys: dict[int, set[str]],
+    anon: bool,
+    remote_inventory: bool,
+    order: str,
+    download_queue: queue.Queue,
+    stats: Stats,
+    stop_event: threading.Event,
+    region: str | None = None,
+) -> None:
+    """Run inventory without allowing a scanner failure to strand consumers."""
+    try:
+        _scanner_impl(
+            bucket, prefix, local_root, levels_meta, bbox_zyx_level0,
+            multiscales, local_chunk_keys, anon, remote_inventory, order,
+            download_queue, stats, stop_event, region,
+        )
+    except Exception as error:
+        stats.inc(failed=1, inventory_failed=1)
+        print(
+            f"\n  WARN: remote inventory scanner failed "
+            f"({type(error).__name__})",
+            file=sys.stderr,
+        )
+    finally:
+        # _drain_queue relies on this signal when no items/futures remain. It
+        # must be published for SDK, network, callback, and local I/O failures.
+        stats.scan_done = True
 
 
 # ---------------------------------------------------------------------------
@@ -842,7 +959,49 @@ def _download_one(
 # Progress display
 # ---------------------------------------------------------------------------
 
-def _progress_loop(stats: Stats, stop_event: threading.Event) -> None:
+def _structured_progress(snapshot: dict) -> dict[str, object]:
+    need, estimated = _remaining_download_estimate(snapshot)
+    chunk_rate = float(snapshot["chunk_rate"])
+    avg_chunk_rate = float(snapshot["avg_chunk_rate"])
+    effective_rate = chunk_rate or avg_chunk_rate
+    eta = need / effective_rate if effective_rate > 0 and need > 0 else None
+    inventory_total = int(snapshot["inventory_total"])
+    inventory_done = int(snapshot["inventory_done"])
+    scan_done = bool(snapshot["scan_done"])
+    phase = "download" if scan_done else "inventory" if inventory_total else "scan"
+    return {
+        "phase": phase,
+        "state": "running",
+        "objectsTotal": int(snapshot["total"]),
+        "objectsScanned": int(snapshot["scanned"]),
+        "objectsCached": int(snapshot["local"]),
+        "objectsQueued": int(snapshot["remote"]),
+        "objectsDownloaded": int(snapshot["downloaded"]),
+        "objectsMissing": int(snapshot["missing_remote"]),
+        "objectsFailed": int(snapshot["failed"]),
+        "bytesDownloaded": int(snapshot["bytes"]),
+        "bytesPerSecond": float(snapshot["rate"]),
+        "objectsPerSecond": chunk_rate,
+        "etaSeconds": eta,
+        "etaEstimated": estimated,
+        "inventoryObjects": int(snapshot["inventory_objects"]),
+        "inventoryPrefixesTotal": inventory_total,
+        "inventoryPrefixesDone": inventory_done,
+        "inventoryFallback": int(snapshot["inventory_failed"]) > 0,
+        "activePrefix": str(snapshot["inventory_prefix"]),
+    }
+
+
+def _progress_loop(
+    stats: Stats,
+    stop_event: threading.Event,
+    *,
+    progress_callback: Callable[[dict[str, object]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    local_root: str | None = None,
+    min_free_bytes: int = 0,
+    abort_reason: dict[str, str] | None = None,
+) -> None:
     while not stop_event.is_set():
         s = stats.snapshot()
         total = s["total"]
@@ -898,6 +1057,42 @@ def _progress_loop(stats: Stats, stop_event: threading.Event) -> None:
 
         sys.stderr.write(line)
         sys.stderr.flush()
+        if progress_callback is not None:
+            try:
+                progress_callback(_structured_progress(s))
+            except Exception as error:
+                if abort_reason is not None:
+                    abort_reason["message"] = f"progress callback failed: {error}"
+                stop_event.set()
+                return
+        try:
+            cancelled = cancel_check is not None and cancel_check()
+        except Exception as error:
+            if abort_reason is not None:
+                abort_reason["message"] = f"cancellation check failed: {error}"
+            stop_event.set()
+            return
+        if cancelled:
+            if abort_reason is not None:
+                abort_reason["message"] = "download cancelled"
+            stop_event.set()
+            return
+        if local_root is not None and min_free_bytes > 0:
+            try:
+                free_bytes = shutil.disk_usage(local_root).free
+            except OSError as error:
+                if abort_reason is not None:
+                    abort_reason["message"] = f"could not inspect cache free space: {error}"
+                stop_event.set()
+                return
+            if free_bytes < min_free_bytes:
+                if abort_reason is not None:
+                    abort_reason["message"] = (
+                        f"cache free-space floor reached: {free_bytes} bytes remain; "
+                        f"minimum is {min_free_bytes} bytes"
+                    )
+                stop_event.set()
+                return
         stop_event.wait(0.5)
 
 
@@ -935,7 +1130,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    progress_callback: Callable[[dict[str, object]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    min_free_bytes: int = 0,
+) -> int:
     args = parse_args(argv)
     remote_root = args.source.rstrip("/")
     local_root = args.dest.rstrip("/")
@@ -1060,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Download order: {args.order}", file=sys.stderr)
     dl_queue: queue.Queue[tuple[int, str, str, str] | None] = queue.Queue(maxsize=10000)
     stop_evt = threading.Event()
+    abort_reason: dict[str, str] = {}
 
     scanner_thread = threading.Thread(
         target=_scanner,
@@ -1069,7 +1271,16 @@ def main(argv: list[str] | None = None) -> int:
         daemon=True,
     )
     progress_thread = threading.Thread(
-        target=_progress_loop, args=(st, stop_evt), daemon=True,
+        target=_progress_loop,
+        args=(st, stop_evt),
+        kwargs={
+            "progress_callback": progress_callback,
+            "cancel_check": cancel_check,
+            "local_root": local_root,
+            "min_free_bytes": min_free_bytes,
+            "abort_reason": abort_reason,
+        },
+        daemon=True,
     )
 
     scanner_thread.start()
@@ -1078,32 +1289,46 @@ def main(argv: list[str] | None = None) -> int:
     n_workers = args.workers
 
     def _drain_queue() -> None:
-        futures: list = []
+        futures: set[Future] = set()
+        max_pending = max(1, n_workers * 2)
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             while True:
-                try:
-                    item = dl_queue.get(timeout=0.2)
-                except queue.Empty:
-                    if st.scan_done and dl_queue.empty():
-                        break
-                    continue
-                if item is None:
+                if stop_evt.is_set():
+                    for future in futures:
+                        future.cancel()
                     break
-                lvl, s3key, lpath, ckey = item
-                fut = pool.submit(_download_one, bucket, s3key, lpath, anon, st,
-                                  level=lvl, chunk_key=ckey)
-                futures.append(fut)
-            for f in as_completed(futures):
-                f.result()
+                while len(futures) < max_pending and not stop_evt.is_set():
+                    try:
+                        item = dl_queue.get(timeout=0.2 if not futures else 0.0)
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        st.scan_done = True
+                        break
+                    lvl, s3key, lpath, ckey = item
+                    futures.add(pool.submit(
+                        _download_one, bucket, s3key, lpath, anon, st,
+                        level=lvl, chunk_key=ckey,
+                    ))
+                if futures:
+                    completed, futures = wait(
+                        futures, timeout=0.2, return_when=FIRST_COMPLETED,
+                    )
+                    for future in completed:
+                        future.result()
+                elif st.scan_done and dl_queue.empty():
+                    break
 
     try:
         _drain_queue()
     except KeyboardInterrupt:
         print("\nInterrupted — stopping...", file=sys.stderr)
+        abort_reason["message"] = "download interrupted"
         stop_evt.set()
 
     stop_evt.set()
     scanner_thread.join(timeout=5)
+    progress_thread.join(timeout=5)
 
     _save_noremote(local_root, st.snapshot_noremote())
 
@@ -1121,12 +1346,23 @@ def main(argv: list[str] | None = None) -> int:
         f" in {snap['elapsed']:.1f}s",
         file=sys.stderr,
     )
+    if progress_callback is not None:
+        final_progress = _structured_progress(snap)
+        final_progress["state"] = "cancelled" if abort_reason else "completed"
+        progress_callback(final_progress)
+    if abort_reason:
+        print(f"ERROR: {abort_reason['message']}", file=sys.stderr)
+        return 2
     return 1 if snap["failed"] else 0
 
 
 def initialize_download_source(local_root: str, source_uri: str, anon: bool,
                                region: str | None = None) -> None:
     """Write _download metadata into local .zattrs for later re-download."""
+    # The downloader addresses an object prefix, so accepting (and then
+    # ignoring) selectors such as versionId would fetch different bytes than
+    # the locator requests. Validate before persisting any source metadata.
+    _parse_s3_uri(source_uri)
     os.makedirs(local_root, exist_ok=True)
     zattrs_path = os.path.join(local_root, ".zattrs")
     if os.path.isfile(zattrs_path):
@@ -1152,6 +1388,9 @@ def download(
     region: str | None = None,
     order: str = "z",
     remote_inventory: bool = True,
+    progress_callback: Callable[[dict[str, object]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    min_free_bytes: int = 0,
 ) -> int:
     """Programmatic entry point — same as CLI but with keyword args.
 
@@ -1177,7 +1416,12 @@ def download(
     # Clear cached S3 client so each download() call gets a fresh session
     # (avoids mixing anon/authenticated credentials between volumes)
     _thread_local.s3_client_cache = None
-    return main(argv)
+    return main(
+        argv,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+        min_free_bytes=min_free_bytes,
+    )
 
 
 if __name__ == "__main__":

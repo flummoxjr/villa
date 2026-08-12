@@ -243,6 +243,68 @@ def test_catalog_index_preserves_identity_and_selectors():
         resolve_volume(records, "2026")
 
 
+def test_catalog_coordinate_identity_preserves_query_outside_selector_fragment():
+    document = sample_catalog()
+    origin = next(iter(next(iter(document["samples"].values()))["volumes"].values()))[
+        "data"
+    ][0]["origins"][0]
+    origin["access_roots"][0]["url"] = "s3://public?versionId=a%2Fb#ignored"
+    queried = index_volumes(CatalogCache(document, {"sha256": "digest"}))[0]
+    assert "#" not in queried.source_locator
+    assert queried.source_locator.endswith(
+        "20260101000001-2.4um.zarr?versionId=a%2Fb"
+    )
+    assert queried.portable_locator(2).endswith("#vc-base-scale=2")
+    assert queried.coordinate_identity(2)["coordinateSpace"].endswith("@L2")
+
+
+@pytest.mark.parametrize("field", ("sample", "volume", "long"))
+def test_catalog_rejects_ids_that_are_not_safe_path_components(field):
+    document = sample_catalog()
+    sample = next(iter(document["samples"].values()))
+    volume = next(iter(sample["volumes"].values()))
+    if field == "sample":
+        sample["sample"]["id"] = "../outside"
+    elif field == "volume":
+        volume["id"] = "nested/volume"
+    else:
+        volume["long_id"] = "..\\outside"
+    with pytest.raises(ValueError, match="safe single path component"):
+        index_volumes(CatalogCache(document, {"sha256": "digest"}))
+
+
+@pytest.mark.parametrize("query_location", ("root", "origin_path"))
+def test_catalog_rejects_secret_bearing_s3_queries_without_reflection(
+    query_location,
+):
+    document = sample_catalog()
+    origin = next(iter(next(iter(document["samples"].values()))["volumes"].values()))[
+        "data"
+    ][0]["origins"][0]
+    secret = "must-not-appear-in-errors"
+    if query_location == "root":
+        origin["access_roots"][0]["url"] = (
+            f"s3://public?X-Amz-Signature={secret}"
+        )
+    else:
+        origin["path"] += f"?X-Amz-Signature={secret}"
+    with pytest.raises(ValueError, match="credential-like query data") as raised:
+        index_volumes(CatalogCache(document, {"sha256": "digest"}))
+    assert secret not in str(raised.value)
+
+
+def test_prefetch_rejects_query_selector_before_request_is_persistable(tmp_path):
+    document = sample_catalog()
+    origin = next(iter(next(iter(document["samples"].values()))["volumes"].values()))[
+        "data"
+    ][0]["origins"][0]
+    query = "versionId=must-not-be-ignored"
+    origin["access_roots"][0]["url"] = f"s3://public?{query}"
+    volume = index_volumes(CatalogCache(document, {"sha256": "digest"}))[0]
+    with pytest.raises(ValueError, match="unsupported") as raised:
+        build_prefetch_request(volume, tmp_path / "cache", 1)
+    assert query not in str(raised.value)
+
 def test_catalog_index_tolerates_explicit_null_shape():
     document = sample_catalog()
     first_sample = next(iter(document["samples"].values()))
