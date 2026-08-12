@@ -43,14 +43,18 @@ struct RemoteFileCacheResult {
 
 [[nodiscard]] std::string normalizeRemoteFileLocation(const std::string& sourceLocation);
 [[nodiscard]] std::string redactedRemoteLocation(std::string_view location);
-// Return the persistent, credential-free source name used by cache sidecars.
+// Return the query/fragment-free source location used for provenance.
 [[nodiscard]] std::string remoteFileCacheSource(std::string_view sourceLocation);
 // Mirror a remote source below remote_sources/<scheme>/<authority>/<path>.
-// Components that are unsafe or non-portable as filesystem names are rejected.
+// Query-bearing variants receive a SHA-256 identity directory; raw query
+// bytes are never persisted. Unsafe components and URL userinfo are rejected.
 [[nodiscard]] std::filesystem::path remoteFileCachePath(std::string_view sourceLocation);
 
 [[nodiscard]] RemoteFileCacheResult cacheRemoteFile(const std::string& sourceLocation, const RemoteFileCacheOptions& options);
 
 void invalidateRemoteFileCacheEntry(const RemoteFileCacheOptions& options);
+// Invalidate the exact query-isolated entry created for sourceLocation.
+void invalidateRemoteFileCacheEntry(
+    const std::string& sourceLocation, const RemoteFileCacheOptions& options);
 
 }  // namespace vc::core::util

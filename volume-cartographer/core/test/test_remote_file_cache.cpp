@@ -172,18 +172,120 @@ TEST_CASE("remote file cache sidecar never stores a raw signed URL")
     options.cacheRoot = root;
     options.destination = "payload";
     options.fetcher = [](const std::string&, const fs::path& tmp) { std::ofstream(tmp) << "ok"; };
-    (void)vc::core::util::cacheRemoteFile("https://example.test/file?X-Amz-Signature=secret", options);
-    const auto sidecar = readBytes(root / "payload.vc-remote-file.json");
+    const auto cached = vc::core::util::cacheRemoteFile(
+        "https://example.test/file?X-Amz-Signature=secret", options);
+    const auto sidecar = readBytes(
+        fs::path(cached.path.string() + ".vc-remote-file.json"));
     CHECK(sidecar.find("secret") == std::string::npos);
     CHECK(sidecar.find("https://example.test/file") != std::string::npos);
+    CHECK(sidecar.find("vc-query-sha256=") != std::string::npos);
+    CHECK(cached.path.lexically_relative(root).string().find("secret") ==
+          std::string::npos);
     fs::remove_all(root);
+}
+
+TEST_CASE("remote file cache isolates query variants by a secret-safe digest")
+{
+    const auto root = temporaryDirectory("query_variants");
+    int fetches = 0;
+    vc::core::util::RemoteFileCacheOptions options;
+    options.cacheRoot = root;
+    options.destination = "objects/payload.bin";
+    options.fetcher = [&](const std::string& source, const fs::path& tmp) {
+        ++fetches;
+        std::ofstream(tmp) << source;
+    };
+
+    const std::string firstSource =
+        "https://example.test/file?versionId=A";
+    const std::string secondSource =
+        "https://example.test/file?versionId=B";
+    const auto first = vc::core::util::cacheRemoteFile(firstSource, options);
+    const auto second = vc::core::util::cacheRemoteFile(secondSource, options);
+    const auto repeated = vc::core::util::cacheRemoteFile(firstSource, options);
+
+    CHECK(first.path != second.path);
+    CHECK(first.path == repeated.path);
+    CHECK_FALSE(first.cacheHit);
+    CHECK_FALSE(second.cacheHit);
+    CHECK(repeated.cacheHit);
+    CHECK(fetches == 2);
+    CHECK(readBytes(first.path) == firstSource);
+    CHECK(readBytes(second.path) == secondSource);
+    for (const auto& path : {first.path, second.path}) {
+        CHECK(path.string().find("versionId") == std::string::npos);
+        const auto sidecar = readBytes(
+            fs::path(path.string() + ".vc-remote-file.json"));
+        CHECK(sidecar.find("versionId=A") == std::string::npos);
+        CHECK(sidecar.find("versionId=B") == std::string::npos);
+        CHECK(sidecar.find("vc-query-sha256=") != std::string::npos);
+    }
+    fs::remove_all(root);
+}
+
+TEST_CASE("query-aware invalidation removes the exact isolated variant")
+{
+    const auto root = temporaryDirectory("query_invalidate");
+    int fetches = 0;
+    vc::core::util::RemoteFileCacheOptions options;
+    options.cacheRoot = root;
+    options.destination = "objects/payload.bin";
+    options.fetcher = [&](const std::string& source, const fs::path& tmp) {
+        ++fetches;
+        std::ofstream(tmp) << source;
+    };
+    const std::string sourceA = "https://example.test/file?versionId=A";
+    const std::string sourceB = "https://example.test/file?versionId=B";
+    (void)vc::core::util::cacheRemoteFile(sourceA, options);
+    const auto resultB = vc::core::util::cacheRemoteFile(sourceB, options);
+
+    vc::core::util::invalidateRemoteFileCacheEntry(sourceA, options);
+    CHECK_FALSE(vc::core::util::cacheRemoteFile(sourceA, options).cacheHit);
+    CHECK(vc::core::util::cacheRemoteFile(sourceB, options).cacheHit);
+    CHECK(fs::is_regular_file(resultB.path));
+    CHECK(fetches == 3);
+    fs::remove_all(root);
+}
+
+TEST_CASE("remote file cache strips fragments before invoking a fetcher")
+{
+    const auto root = temporaryDirectory("fragment");
+    std::string requested;
+    vc::core::util::RemoteFileCacheOptions options;
+    options.cacheRoot = root;
+    options.destination = "payload";
+    options.fetcher = [&](const std::string& source, const fs::path& tmp) {
+        requested = source;
+        std::ofstream(tmp) << "ok";
+    };
+    (void)vc::core::util::cacheRemoteFile(
+        "https://example.test/file?versionId=1#vc-base-scale=2", options);
+    CHECK(requested == "https://example.test/file?versionId=1");
+    CHECK(requested.find('#') == std::string::npos);
+    fs::remove_all(root);
+}
+
+TEST_CASE("remote diagnostics redact URL userinfo query and fragment")
+{
+    const auto redacted = vc::core::util::redactedRemoteLocation(
+        "https://user:password@example.test/file?token=secret#selector");
+    CHECK(redacted ==
+          "https://<redacted>@example.test/file?<redacted>");
+    CHECK(redacted.find("user") == std::string::npos);
+    CHECK(redacted.find("password") == std::string::npos);
+    CHECK(redacted.find("secret") == std::string::npos);
+    CHECK(redacted.find("selector") == std::string::npos);
 }
 
 TEST_CASE("remote file cache mirrors readable source paths")
 {
-    CHECK(vc::core::util::remoteFileCachePath(
-              "https://example.test/bucket/run/file.json?token=secret") ==
-          fs::path("remote_sources/https/example.test/bucket/run/file.json"));
+    const auto queryPath = vc::core::util::remoteFileCachePath(
+        "https://example.test/bucket/run/file.json?token=secret");
+    CHECK(queryPath ==
+          fs::path("remote_sources/https/example.test/bucket/run/") /
+              "__vc_query_sha256_1359227d95e1ba804467fce441aeb48f2c5c687357dd015ac9d69a204b4bee3d" /
+              "file.json");
+    CHECK(queryPath.string().find("secret") == std::string::npos);
     CHECK(vc::core::util::remoteFileCachePath(
               "s3://bucket/run/file.json") ==
           fs::path("remote_sources/s3/bucket/run/file.json"));
@@ -197,5 +299,9 @@ TEST_CASE("remote file cache mirrors readable source paths")
     CHECK_THROWS_AS(
         vc::core::util::remoteFileCachePath(
             "https://example.test/run/bad:name.json"),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        vc::core::util::remoteFileCachePath(
+            "https://user:password@example.test/run/file.json"),
         std::invalid_argument);
 }

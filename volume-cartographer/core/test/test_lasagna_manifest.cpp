@@ -4,6 +4,7 @@
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LineModel.hpp"
 #include "vc/lasagna/Manifest.hpp"
+#include "utils/zarr.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -192,6 +193,57 @@ TEST_CASE("LasagnaDataset resolves marker-backed remote relative groups")
     fs::remove_all(dir);
 }
 
+TEST_CASE("Lasagna remote sparse-chunk markers support cache-only replay")
+{
+    const auto dir = makeTmpDir("remote-sparse-marker");
+    const auto manifestPath = dir / "dataset.lasagna.json";
+    {
+        std::ofstream out(manifestPath);
+        out << R"({
+          "version": 2,
+          "groups": {
+            "pred": {
+              "zarr": "pred.zarr/0",
+              "scaledown": 0,
+              "channels": ["presence"]
+            }
+          }
+        })";
+    }
+    {
+        std::ofstream out(dir / vc::lasagna::kLasagnaRemoteMarker);
+        out << R"({
+          "artifact_url":"http://127.0.0.1:1/unreachable",
+          "manifest_file":"dataset.lasagna.json"
+        })";
+    }
+    const auto metadata =
+        dir / ".lasagna-zarr-metadata" / "pred.zarr" / "0" / ".zarray";
+    fs::create_directories(metadata.parent_path());
+    {
+        std::ofstream out(metadata);
+        out << R"({
+          "zarr_format":2,"shape":[1,1,1],"chunks":[1,1,1],
+          "dtype":"|u1","compressor":null,"fill_value":0,
+          "order":"C","filters":null,"dimension_separator":"/"
+        })";
+    }
+    const auto missing = dir / "pred.zarr" / "0" / "0" / "0" /
+                         "0.vc-missing";
+    fs::create_directories(missing.parent_path());
+    std::ofstream(missing).close();
+
+    const auto dataset = vc::lasagna::LasagnaDataset::open(manifestPath);
+    const auto& group = dataset.manifest().groups.front();
+    const auto array = vc::lasagna::openLasagnaChannelArray(
+        dataset.manifest(), group, 1);
+    const std::array<std::size_t, 3> chunk{0, 0, 0};
+    const auto values = array.read_chunk(chunk);
+    CHECK_FALSE(values.has_value());
+
+    fs::remove_all(dir);
+}
+
 TEST_CASE("LasagnaDataset rejects escaping relative remote groups")
 {
     const auto dir = makeTmpDir("remote-marker-escape");
@@ -218,6 +270,48 @@ TEST_CASE("LasagnaDataset rejects escaping relative remote groups")
 
     CHECK_THROWS_AS(vc::lasagna::LasagnaDataset::open(manifestPath),
                     std::runtime_error);
+
+    fs::remove_all(dir);
+}
+
+TEST_CASE("LasagnaDataset rejects ambiguous remote group URL paths")
+{
+    const auto dir = makeTmpDir("remote-marker-url-paths");
+    const auto manifestPath = dir / "dataset.lasagna.json";
+    {
+        std::ofstream out(dir / vc::lasagna::kLasagnaRemoteMarker);
+        out << R"({
+          "artifact_url":"https://example.test/artifact?signature=preserved",
+          "manifest_file":"dataset.lasagna.json"
+        })";
+    }
+
+    for (const std::string& path : {
+             "pred.zarr?override=true",
+             "pred.zarr#fragment",
+             "folder\\pred.zarr",
+             "C:/pred.zarr",
+             "%2e%2e/pred.zarr",
+             "folder%2fpred.zarr",
+         }) {
+        {
+            std::ofstream out(manifestPath);
+            out << nlohmann::json{
+                {"version", 2},
+                {"groups", {{"pred", {
+                    {"zarr", path},
+                    {"channels", nlohmann::json::array({"presence"})},
+                }}}},
+            }.dump();
+        }
+        bool rejected = false;
+        try {
+            (void)vc::lasagna::LasagnaDataset::open(manifestPath);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        CHECK_MESSAGE(rejected, "path should be rejected: " << path);
+    }
 
     fs::remove_all(dir);
 }

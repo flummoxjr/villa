@@ -69,13 +69,7 @@ namespace {
 {
     utils::HttpClient::Config config;
     config.transfer_timeout = std::chrono::seconds{60};
-    config.aws_auth = explicitAuth;
-    if (endpoint.useAwsSigv4) {
-        if (config.aws_auth.empty())
-            config.aws_auth = utils::AwsAuth::load();
-        if (!endpoint.awsRegion.empty())
-            config.aws_auth.region = endpoint.awsRegion;
-    }
+    config.aws_auth = vc::remoteAccessPolicy(endpoint, explicitAuth).auth;
     return utils::HttpClient(std::move(config));
 }
 
@@ -103,9 +97,34 @@ namespace {
 
 [[nodiscard]] std::string normalizedRelativeRemoteKey(const std::string& rawPath)
 {
+    const auto unsafeDelimiter = rawPath.find_first_of("\\?#");
+    const bool windowsDrive = rawPath.size() >= 2
+        && std::isalpha(static_cast<unsigned char>(rawPath[0]))
+        && rawPath[1] == ':';
+    const bool controlCharacter = std::any_of(
+        rawPath.begin(), rawPath.end(), [](unsigned char character) {
+            return character < 0x20 || character == 0x7f;
+        });
+    std::string lower = rawPath;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    // Percent-encoded separators and dot segments are interpreted
+    // inconsistently by proxies/object stores. A manifest-relative key must
+    // be a path only; authentication/query material belongs to its trusted
+    // artifact base URL.
+    const bool encodedTraversal = lower.find("%2f") != std::string::npos
+        || lower.find("%5c") != std::string::npos
+        || lower.find("%2e") != std::string::npos
+        || lower.find("%3f") != std::string::npos
+        || lower.find("%23") != std::string::npos
+        || lower.find("%00") != std::string::npos;
     const std::filesystem::path path(rawPath);
     const auto normalized = path.lexically_normal();
-    if (rawPath.empty() || path.is_absolute() || normalized.empty() ||
+    if (rawPath.empty() || unsafeDelimiter != std::string::npos
+        || windowsDrive || controlCharacter || encodedTraversal
+        || path.is_absolute() || normalized.empty() ||
         *normalized.begin() == "..") {
         throw std::runtime_error(
             "Remote Lasagna group path must remain inside the artifact: " +
@@ -218,6 +237,8 @@ public:
         const auto path = cachePath(relative);
         if (std::filesystem::is_regular_file(path))
             return true;
+        if (!isMetadataPath(relative) && hasMissingMarker(path))
+            return false;
         if (isMetadataPath(relative) &&
             std::filesystem::is_regular_file(cacheRoot_ / relative)) {
             return true;
@@ -240,6 +261,8 @@ public:
         const auto path = cachePath(relative);
         if (auto bytes = readIfExists(path, !isMetadataPath(relative)))
             return bytes;
+        if (!isMetadataPath(relative) && hasMissingMarker(path))
+            return std::nullopt;
         if (isMetadataPath(relative)) {
             const auto legacyPath = cacheRoot_ / relative;
             if (auto bytes = readIfExists(legacyPath, false)) {
@@ -258,6 +281,8 @@ public:
             std::lock_guard<std::mutex> lock(inFlightMutex_);
             if (auto bytes = readIfExists(path, !isMetadataPath(relative)))
                 return bytes;
+            if (!isMetadataPath(relative) && hasMissingMarker(path))
+                return std::nullopt;
             if (auto it = inFlight_.find(requestKey); it != inFlight_.end()) {
                 request = it->second;
             } else {
@@ -291,10 +316,19 @@ public:
             const auto response = client_->get(makeUrl(key));
             if (response.ok()) {
                 bytes = std::move(response.body);
+                std::error_code removeError;
+                std::filesystem::remove(missingMarkerPath(path), removeError);
             } else if (!response.not_found()) {
                 throw std::runtime_error(
                     "Remote Lasagna Zarr fetch failed HTTP " +
                     std::to_string(response.status_code) + ": " + key);
+            } else if (!isMetadataPath(relative)) {
+                // Published Zarrs can be sparse. Persist the 404 decision next
+                // to the exact-byte object cache so an offline/cache-only
+                // replay does not need to rediscover the same absent chunk.
+                // The cache root is already scoped to the canonical artifact
+                // URL, so this marker cannot bleed across sources.
+                publish(missingMarkerPath(path), {}, true);
             }
             if (bytes)
                 // Preserve the source object byte-for-byte. Do not decode and
@@ -388,6 +422,20 @@ private:
     {
         return isMetadataPath(relative) ? metadataPath(relative)
                                         : cacheRoot_ / relative;
+    }
+
+    [[nodiscard]] static std::filesystem::path missingMarkerPath(
+        const std::filesystem::path& payload)
+    {
+        return std::filesystem::path(payload.string() + ".vc-missing");
+    }
+
+    [[nodiscard]] static bool hasMissingMarker(
+        const std::filesystem::path& payload)
+    {
+        std::error_code error;
+        return std::filesystem::is_regular_file(
+            missingMarkerPath(payload), error) && !error;
     }
 
     [[nodiscard]] bool metadataExists(const std::filesystem::path& relative) const
