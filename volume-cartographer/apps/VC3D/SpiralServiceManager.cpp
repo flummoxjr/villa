@@ -22,6 +22,7 @@
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
@@ -41,6 +42,83 @@ constexpr int kPollReconnectMs = 5000;
 constexpr int kEventPollMs = 500;
 constexpr int kMutationRetries = 2;
 constexpr int kPreviewCacheKept = 3;
+
+struct CheckpointCopyResult {
+    QString error;
+    bool cancelled = false;
+};
+
+CheckpointCopyResult copyCheckpointAtomically(
+    const QString& sourcePath,
+    const QString& destinationPath,
+    const std::shared_ptr<std::atomic_bool>& cancelled)
+{
+    QFile source(sourcePath);
+    if (!source.open(QIODevice::ReadOnly)) {
+        return {QObject::tr("Could not read %1").arg(sourcePath), false};
+    }
+    QSaveFile destination(destinationPath);
+    destination.setDirectWriteFallback(false);
+    if (!destination.open(QIODevice::WriteOnly)) {
+        return {QObject::tr("Could not create a temporary file for %1")
+                    .arg(destinationPath),
+                false};
+    }
+    constexpr qint64 kCopyChunkBytes = 4LL * 1024 * 1024;
+    while (!source.atEnd()) {
+        if (cancelled && cancelled->load(std::memory_order_acquire)) {
+            destination.cancelWriting();
+            return {{}, true};
+        }
+        const QByteArray chunk = source.read(kCopyChunkBytes);
+        if (chunk.isEmpty() && source.error() != QFileDevice::NoError) {
+            destination.cancelWriting();
+            return {QObject::tr("Could not read %1").arg(sourcePath), false};
+        }
+        if (!chunk.isEmpty() && destination.write(chunk) != chunk.size()) {
+            destination.cancelWriting();
+            return {QObject::tr("Could not write %1").arg(destinationPath),
+                    false};
+        }
+    }
+    if (cancelled && cancelled->load(std::memory_order_acquire)) {
+        destination.cancelWriting();
+        return {{}, true};
+    }
+    if (!destination.commit()) {
+        return {QObject::tr("Could not atomically replace %1")
+                    .arg(destinationPath),
+                false};
+    }
+    return {};
+}
+
+QString redactCredential(QString text, const QString& credential)
+{
+    if (!credential.isEmpty())
+        text.replace(credential, QStringLiteral("<redacted>"));
+    return text;
+}
+
+QJsonValue redactCredential(const QJsonValue& value, const QString& credential)
+{
+    if (credential.isEmpty()) return value;
+    if (value.isString()) return redactCredential(value.toString(), credential);
+    if (value.isArray()) {
+        QJsonArray result;
+        for (const QJsonValue& item : value.toArray())
+            result.append(redactCredential(item, credential));
+        return result;
+    }
+    if (value.isObject()) {
+        QJsonObject result;
+        const QJsonObject object = value.toObject();
+        for (auto it = object.begin(); it != object.end(); ++it)
+            result.insert(it.key(), redactCredential(it.value(), credential));
+        return result;
+    }
+    return value;
+}
 
 // Deterministic per-dataset default output root, outside the dataset: the
 // service requires --output and rejects a location under --dataset.
@@ -172,6 +250,15 @@ bool SpiralServiceManager::ownsProcess() const
     return _process && _process->state() != QProcess::NotRunning;
 }
 
+bool SpiralServiceManager::isSafeDirectEndpoint(const QUrl& endpoint)
+{
+    return endpoint.isValid() && !endpoint.host().isEmpty()
+        && (endpoint.scheme() == QLatin1String("http")
+            || endpoint.scheme() == QLatin1String("https"))
+        && endpoint.userInfo().isEmpty() && endpoint.query().isEmpty()
+        && endpoint.fragment().isEmpty();
+}
+
 QString SpiralServiceManager::findPython() const
 {
     QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
@@ -248,7 +335,11 @@ void SpiralServiceManager::connectToService(const SpiralServiceProfile& profile)
     _advertisedDataset = {};
 
     _credential = profile.apiKey;
-    if (_credential.isEmpty())
+    // The low-level manager may retain the resolved credential for requests,
+    // but its public profile is always safe to inspect or serialize.
+    _profile.apiKey.clear();
+    if (_credential.isEmpty() && !profile.autoLaunch
+        && profile.transport == SpiralServiceProfile::Transport::Direct)
         _credential = qEnvironmentVariable("SPIRAL_API_KEY");
 
     if (profile.autoLaunch) {
@@ -256,12 +347,24 @@ void SpiralServiceManager::connectToService(const SpiralServiceProfile& profile)
         return;
     }
     if (profile.transport == SpiralServiceProfile::Transport::SshTunnel) {
+        if (!SpiralSshTunnel::isSafeDestination(profile.sshDestination)
+            || profile.remoteServicePort <= 0
+            || profile.remoteServicePort > 65535) {
+            const QString message = tr(
+                "The configured SSH destination or service port is invalid");
+            setConnectionState(ConnectionState::Failed, message);
+            emit errorOccurred(message);
+            return;
+        }
         setConnectionState(ConnectionState::Starting, tr("Opening SSH tunnel to %1").arg(profile.sshDestination));
         startTunnel();
         return;
     }
-    if (!profile.baseUrl.isValid() || profile.baseUrl.host().isEmpty()) {
-        setConnectionState(ConnectionState::Failed, tr("The service URL is not valid"));
+    if (!isSafeDirectEndpoint(profile.baseUrl)) {
+        const QString message = tr(
+            "The service URL must be an HTTP(S) endpoint without userinfo, query, or fragment");
+        setConnectionState(ConnectionState::Failed, message);
+        emit errorOccurred(message);
         return;
     }
     _baseUrl = profile.baseUrl;
@@ -344,7 +447,8 @@ void SpiralServiceManager::startLocalProcess()
         _process->setProcessChannelMode(QProcess::SeparateChannels);
         connect(_process, &QProcess::readyReadStandardOutput, this, [this]() {
             const QString output = QString::fromUtf8(_process->readAllStandardOutput());
-            for (const QString& line : output.split('\n', Qt::SkipEmptyParts)) {
+            for (const QString& rawLine : output.split('\n', Qt::SkipEmptyParts)) {
+                const QString line = redactCredential(rawLine, _credential);
                 // Once the connection is Ready the structured event stream
                 // delivers the service's console lines; relaying stdout as
                 // well would duplicate them. Before that, stdout is the only
@@ -362,11 +466,13 @@ void SpiralServiceManager::startLocalProcess()
         });
         connect(_process, &QProcess::readyReadStandardError, this, [this]() {
             const QString output = QString::fromUtf8(_process->readAllStandardError());
-            for (const QString& line : output.split('\n', Qt::SkipEmptyParts))
+            for (const QString& rawLine : output.split('\n', Qt::SkipEmptyParts)) {
+                const QString line = redactCredential(rawLine, _credential);
                 if (_connectionState != ConnectionState::Ready) emit logMessage(line);
+            }
         });
         connect(_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-            emit errorOccurred(_process->errorString());
+            emit errorOccurred(redactCredential(_process->errorString(), _credential));
         });
         connect(_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                 [this](int code, QProcess::ExitStatus) {
@@ -379,7 +485,7 @@ void SpiralServiceManager::startLocalProcess()
                         QString::fromUtf8(_process->readAllStandardOutput())
                         + QString::fromUtf8(_process->readAllStandardError());
                     for (const QString& line : tail.split('\n', Qt::SkipEmptyParts))
-                        emit logMessage(line);
+                        emit logMessage(redactCredential(line, _credential));
                     if (_profile.autoLaunch
                         && _connectionState != ConnectionState::Disconnected) {
                         setConnectionState(ConnectionState::Failed, tr("The local Spiral service stopped"));
@@ -394,10 +500,14 @@ void SpiralServiceManager::startLocalProcess()
     const QString oldPythonPath = environment.value(QStringLiteral("PYTHONPATH"));
     environment.insert(QStringLiteral("PYTHONPATH"), oldPythonPath.isEmpty() ? moduleDir : moduleDir + QDir::listSeparator() + oldPythonPath);
     environment.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));
+    constexpr auto credentialEnvironment = "VC3D_SPIRAL_EPHEMERAL_KEY";
+    environment.insert(QString::fromLatin1(credentialEnvironment), _credential);
     _process->setProcessEnvironment(environment);
     setConnectionState(ConnectionState::Starting);
     _ownedLaunchBinding = binding;
-    _process->start(python, QStringList{service, QStringLiteral("--nonce"), _credential,
+    _process->start(python, QStringList{service,
+                                        QStringLiteral("--credential-environment-variable"),
+                                        QString::fromLatin1(credentialEnvironment),
                                         QStringLiteral("--parent-pid"),
                                         QString::number(QCoreApplication::applicationPid())}
                                 + binding);
@@ -483,6 +593,10 @@ void SpiralServiceManager::fetchAdvertisedDataset()
 
 void SpiralServiceManager::disconnectFromService()
 {
+    // Invalidate every client-side transfer before changing connection state.
+    // This aborts sockets and removes active cache partials, but never sends a
+    // stop request to an independently running service.
+    cancelClientTransfers();
     ++_connectionGeneration;
     _poll->stop();
     _eventPoll->stop();
@@ -504,7 +618,12 @@ void SpiralServiceManager::disconnectFromService()
 void SpiralServiceManager::reconnect()
 {
     if (_profile.id.isEmpty()) return;
-    connectToService(_profile);
+    SpiralServiceProfile profile = _profile;
+    // Reuse the in-memory credential for GUI reconnects. The shared
+    // controller re-resolves environment/file references before calling this
+    // method for agent-originated reconnects.
+    profile.apiKey = _credential;
+    connectToService(profile);
 }
 
 void SpiralServiceManager::ensureStarted()
@@ -531,6 +650,54 @@ void SpiralServiceManager::stopService()
     }
 }
 
+void SpiralServiceManager::trackTransferReply(QNetworkReply* reply)
+{
+    if (!reply) return;
+    _transferReplies.insert(reply);
+    connect(reply, &QObject::destroyed, this,
+            [this, reply]() { _transferReplies.remove(reply); });
+}
+
+void SpiralServiceManager::cancelTransferReplies()
+{
+    ++_transferGeneration;
+    const auto replies = _transferReplies;
+    _transferReplies.clear();
+    for (QNetworkReply* reply : replies)
+        if (reply) reply->abort();
+}
+
+void SpiralServiceManager::cancelCheckpointDownload()
+{
+    if (_checkpointCopyCancel)
+        _checkpointCopyCancel->store(true, std::memory_order_release);
+    cancelTransferReplies();
+    _artifactCache->cancelInFlight();
+    _fetchingCheckpointArtifact.clear();
+    // cancelInFlight() invalidates every artifact-cache job. If an automatic
+    // preview happened to overlap the checkpoint transfer, make it eligible
+    // for retry from the next authoritative status snapshot.
+    _fetchingPreviewArtifact.clear();
+}
+
+void SpiralServiceManager::cancelInputUpload()
+{
+    cancelTransferReplies();
+}
+
+void SpiralServiceManager::cancelClientTransfers()
+{
+    // transferGeneration also suppresses QtConcurrent digest completions that
+    // were already running. They may finish their current local read, but can
+    // no longer start an upload or publish a completion after this returns.
+    if (_checkpointCopyCancel)
+        _checkpointCopyCancel->store(true, std::memory_order_release);
+    cancelTransferReplies();
+    _artifactCache->cancelInFlight();
+    _fetchingCheckpointArtifact.clear();
+    _fetchingPreviewArtifact.clear();
+}
+
 QString SpiralServiceManager::commandId()
 {
     // The random client id keeps commands from different computers from
@@ -542,7 +709,16 @@ QNetworkRequest SpiralServiceManager::makeRequest(const QString& path, int timeo
 {
     QUrl url = _baseUrl;
     const QUrl relative(path);
-    url.setPath(relative.path());
+    // A direct endpoint may be rooted below the host (for example behind a
+    // reverse proxy at /spiral). Preserve that base path when addressing the
+    // fixed service routes; replacing it silently sent credentials and
+    // commands to the wrong path on the same host.
+    QString basePath = url.path();
+    while (basePath.endsWith(QLatin1Char('/'))) basePath.chop(1);
+    QString servicePath = relative.path();
+    if (!servicePath.startsWith(QLatin1Char('/')))
+        servicePath.prepend(QLatin1Char('/'));
+    url.setPath(basePath + servicePath);
     url.setQuery(relative.query());
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -598,7 +774,12 @@ void SpiralServiceManager::rebuildSession(QJsonObject request)
                               [this, finish](const QString& hostPath, const QString& error,
                                              bool reused) mutable {
                                   if (hostPath.isEmpty()) {
-                                      emit errorOccurred(tr("Resume checkpoint upload failed: %1").arg(error));
+                                      const QString message = tr(
+                                          "Resume checkpoint upload failed: %1")
+                                                                  .arg(error);
+                                      emit commandFinished(
+                                          QStringLiteral("rebuild"), {}, message);
+                                      emit errorOccurred(message);
                                       return;
                                   }
                                   emit logMessage(
@@ -611,9 +792,26 @@ void SpiralServiceManager::rebuildSession(QJsonObject request)
 
 void SpiralServiceManager::rebuildWithDefaults()
 {
-    if (!isReady()) return;
+    if (!isReady()) {
+        emit commandFinished(
+            QStringLiteral("rebuild"), {},
+            tr("Spiral service is not connected"));
+        return;
+    }
     sendRebuildRequest({{QStringLiteral("defaults"), true},
                         {QStringLiteral("command_id"), commandId()}});
+}
+
+void SpiralServiceManager::rebuildOpaque(QJsonObject request)
+{
+    if (!isReady()) {
+        emit commandFinished(
+            QStringLiteral("rebuild"), {},
+            tr("Spiral service is not connected"));
+        return;
+    }
+    request[QStringLiteral("command_id")] = commandId();
+    sendRebuildRequest(std::move(request));
 }
 
 void SpiralServiceManager::sendRebuildRequest(QJsonObject request)
@@ -621,6 +819,10 @@ void SpiralServiceManager::sendRebuildRequest(QJsonObject request)
     postWithRetry(QStringLiteral("/session/rebuild"), request, Timeout::Load, kMutationRetries,
                   [this](const QJsonObject& response) {
                       handleStatus(response);
+                      emit commandFinished(QStringLiteral("rebuild"), response, {});
+                  },
+                  [this](const QString& error) {
+                      emit commandFinished(QStringLiteral("rebuild"), {}, error);
                   });
 }
 
@@ -629,12 +831,14 @@ void SpiralServiceManager::uploadCheckpointForResume(
     std::function<void(const QString&, const QString&, bool)> done)
 {
     const quint64 generation = _connectionGeneration;
+    const quint64 transferGeneration = _transferGeneration;
     auto* watcher = new QFutureWatcher<QJsonObject>(this);
     connect(watcher, &QFutureWatcher<QJsonObject>::finished, this,
-            [this, watcher, localPath, generation, done]() {
+            [this, watcher, localPath, generation, transferGeneration, done]() {
                 const QJsonObject digest = watcher->result();
                 watcher->deleteLater();
-                if (generation != _connectionGeneration) return;
+                if (generation != _connectionGeneration
+                    || transferGeneration != _transferGeneration) return;
                 if (digest.contains(QStringLiteral("error"))) {
                     done({}, digest.value(QStringLiteral("error")).toString(), false);
                     return;
@@ -690,13 +894,20 @@ void SpiralServiceManager::uploadCheckpointForResume(
                          QFile* fileRaw = file.release();
                          auto* reply = _network->put(request, fileRaw);
                          fileRaw->setParent(reply);
+                         trackTransferReply(reply);
                          connect(reply, &QNetworkReply::uploadProgress, this,
                                  [this](qint64 sent, qint64 total) {
                                      emit checkpointUploadProgress(sent, total);
                                  });
                          const quint64 putGeneration = _connectionGeneration;
+                         const quint64 putTransferGeneration = _transferGeneration;
                          connect(reply, &QNetworkReply::finished, this,
-                                 [this, reply, putGeneration, uploadId, done]() {
+                                 [this, reply, putGeneration, putTransferGeneration,
+                                  uploadId, done]() {
+                                     if (putTransferGeneration != _transferGeneration) {
+                                         reply->deleteLater();
+                                         return;
+                                     }
                                      handleReply(reply, putGeneration,
                                                  [this, uploadId, done](const QJsonObject&) {
                                                      post(QStringLiteral("/session/inputs/%1/finalize").arg(uploadId),
@@ -713,14 +924,14 @@ void SpiralServiceManager::uploadCheckpointForResume(
                                                           },
                                                           [done](const QString& error) {
                                                               done({}, error, false);
-                                                          });
+                                                          }, true);
                                                  },
                                                  [done](const QString& error) {
                                                      done({}, error, false);
                                                  });
                                  });
                      },
-                     [done](const QString& error) { done({}, error, false); });
+                     [done](const QString& error) { done({}, error, false); }, true);
             });
     watcher->setFuture(QtConcurrent::run([localPath]() -> QJsonObject {
         QFile file(localPath);
@@ -753,14 +964,30 @@ void SpiralServiceManager::runIterations(int iterations,
          {QStringLiteral("influence"), influenceConfig},
          {QStringLiteral("inputs"), inputs},
          {QStringLiteral("expected_session_revision"), _sessionRevision}},
-        Timeout::Command, kMutationRetries, {});
+        Timeout::Command, kMutationRetries,
+        [this](const QJsonObject& response) {
+            // The accepted response is an authoritative status revision. Feed
+            // it through the normal ordering path before reporting command
+            // acceptance so fast runs cannot disappear between status polls.
+            handleStatus(response);
+            emit commandFinished(QStringLiteral("run"), response, {});
+        },
+        [this](const QString& error) {
+            emit commandFinished(QStringLiteral("run"), {}, error);
+        });
 }
 
 void SpiralServiceManager::stopAfterIteration()
 {
     postWithRetry(QStringLiteral("/session/stop"),
                   {{QStringLiteral("command_id"), commandId()}},
-                  Timeout::Command, kMutationRetries, {});
+                  Timeout::Command, kMutationRetries,
+                  [this](const QJsonObject& response) {
+                      emit commandFinished(QStringLiteral("stop"), response, {});
+                  },
+                  [this](const QString& error) {
+                      emit commandFinished(QStringLiteral("stop"), {}, error);
+                  });
 }
 
 void SpiralServiceManager::saveCheckpoint(const QString& name)
@@ -777,12 +1004,27 @@ void SpiralServiceManager::saveCheckpoint(const QString& name)
                       // The saved file joins the checkpoints the service
                       // advertises, which is what a load offers to choose from.
                       fetchAdvertisedDataset();
+                      emit commandFinished(QStringLiteral("checkpoint_save"), response, {});
+                  },
+                  [this](const QString& error) {
+                      emit commandFinished(QStringLiteral("checkpoint_save"), {}, error);
                   });
 }
 
 void SpiralServiceManager::requestPreview()
 {
-    if (!isReady() || _previewRequestInFlight) return;
+    if (!isReady()) {
+        emit commandFinished(
+            QStringLiteral("preview_export"), {},
+            tr("Spiral service is not connected"));
+        return;
+    }
+    if (_previewRequestInFlight) {
+        emit commandFinished(
+            QStringLiteral("preview_export"), {},
+            tr("A Spiral preview export is already in progress"));
+        return;
+    }
     _previewRequestInFlight = true;
     // The service accepts the export and returns; the work itself costs
     // minutes and is followed through the status snapshot this manager
@@ -794,9 +1036,11 @@ void SpiralServiceManager::requestPreview()
                   [this](const QJsonObject& response) {
                       _previewRequestInFlight = false;
                       handleStatus(response);
+                      emit commandFinished(QStringLiteral("preview_export"), response, {});
                   },
                   [this](const QString& error) {
                       _previewRequestInFlight = false;
+                      emit commandFinished(QStringLiteral("preview_export"), {}, error);
                       emit logMessage(tr("Preview export failed: %1").arg(error));
                   });
 }
@@ -831,7 +1075,11 @@ void SpiralServiceManager::loadCheckpoint(const QString& hostPath,
         [this, body, localPath](const QString& uploaded, const QString& error,
                                 bool reused) mutable {
             if (uploaded.isEmpty()) {
-                emit errorOccurred(tr("Checkpoint upload failed: %1").arg(error));
+                const QString message =
+                    tr("Checkpoint upload failed: %1").arg(error);
+                emit commandFinished(
+                    QStringLiteral("checkpoint_load"), {}, message);
+                emit errorOccurred(message);
                 return;
             }
             emit logMessage(reused
@@ -883,49 +1131,73 @@ void SpiralServiceManager::sendLoadCheckpoint(QJsonObject body,
 
 void SpiralServiceManager::downloadCheckpoint(const QString& localPath)
 {
+    const auto copyCancelled = std::make_shared<std::atomic_bool>(false);
+    _checkpointCopyCancel = copyCancelled;
     emit checkpointDownloadProgress(QStringLiteral("creating"), 0, 0);
     postWithRetry(
         QStringLiteral("/session/download-checkpoint"),
         {{QStringLiteral("command_id"), commandId()}},
         Timeout::LongCommand, kMutationRetries,
-        [this, localPath](const QJsonObject& response) {
+        [this, localPath, copyCancelled](const QJsonObject& response) {
             const QJsonObject ref = response.value(QStringLiteral("checkpoint_artifact")).toObject();
             const QString artifactId = ref.value(QStringLiteral("id")).toString();
             const QString sessionId = response.value(QStringLiteral("session_id")).toString();
             if (artifactId.isEmpty()) {
+                if (_checkpointCopyCancel == copyCancelled)
+                    _checkpointCopyCancel.reset();
                 emit checkpointDownloadFinished(localPath, tr("The service did not return a checkpoint artifact"));
                 return;
             }
             _fetchingCheckpointArtifact = artifactId;
             _artifactCache->fetchArtifact(
                 sessionId, artifactId,
-                [this, localPath](const QString& entryPath, const QString& error, bool) {
+                [this, localPath, copyCancelled](
+                    const QString& entryPath, const QString& error, bool) {
                     _fetchingCheckpointArtifact.clear();
                     if (entryPath.isEmpty()) {
-                        emit checkpointDownloadFinished(localPath, error);
+                        if (_checkpointCopyCancel == copyCancelled)
+                            _checkpointCopyCancel.reset();
+                        if (!copyCancelled->load(std::memory_order_acquire))
+                            emit checkpointDownloadFinished(
+                                localPath,
+                                redactCredential(error, _credential));
                         return;
                     }
                     emit checkpointDownloadProgress(QStringLiteral("copying"), 0, 0);
-                    // Atomic replacement: a failed transfer cannot leave a
-                    // partial file at the selected destination.
-                    const QString temporary = localPath + QStringLiteral(".part");
-                    QFile::remove(temporary);
-                    if (!QFile::copy(entryPath, temporary)) {
-                        emit checkpointDownloadFinished(localPath, tr("Could not write %1").arg(temporary));
-                        return;
-                    }
-                    QFile::remove(localPath);
-                    if (!QFile::rename(temporary, localPath)) {
-                        QFile::remove(temporary);
-                        emit checkpointDownloadFinished(localPath, tr("Could not replace %1").arg(localPath));
-                        return;
-                    }
-                    emit checkpointDownloadFinished(localPath, {});
+                    const quint64 generation = _connectionGeneration;
+                    const quint64 transferGeneration = _transferGeneration;
+                    auto* watcher = new QFutureWatcher<CheckpointCopyResult>(this);
+                    connect(
+                        watcher,
+                        &QFutureWatcher<CheckpointCopyResult>::finished,
+                        this,
+                        [this, watcher, localPath, copyCancelled, generation,
+                         transferGeneration]() {
+                            const CheckpointCopyResult result = watcher->result();
+                            watcher->deleteLater();
+                            if (_checkpointCopyCancel == copyCancelled)
+                                _checkpointCopyCancel.reset();
+                            if (generation != _connectionGeneration
+                                || transferGeneration != _transferGeneration
+                                || result.cancelled
+                                || copyCancelled->load(std::memory_order_acquire)) {
+                                return;
+                            }
+                            emit checkpointDownloadFinished(localPath, result.error);
+                        });
+                    watcher->setFuture(QtConcurrent::run(
+                        [entryPath, localPath, copyCancelled]() {
+                            return copyCheckpointAtomically(
+                                entryPath, localPath, copyCancelled);
+                        }));
                 });
         },
-        [this, localPath](const QString& error) {
-            emit checkpointDownloadFinished(localPath, error);
-        });
+        [this, localPath, copyCancelled](const QString& error) {
+            if (_checkpointCopyCancel == copyCancelled)
+                _checkpointCopyCancel.reset();
+            if (!copyCancelled->load(std::memory_order_acquire))
+                emit checkpointDownloadFinished(localPath, error);
+        }, {}, true);
 }
 
 void SpiralServiceManager::commitInputs()
@@ -953,19 +1225,33 @@ void SpiralServiceManager::removeEphemeralInput(const QString& kind, const QStri
     // The target is named in the path, so this is a bodyless DELETE and goes
     // through the same helpers as every other verb.
     del(QStringLiteral("/session/ephemeral-inputs/%1/%2").arg(kind, inputId),
-        Timeout::Command);
+        Timeout::Command,
+        [this, kind, inputId](const QJsonObject& response) {
+            QJsonObject result = response;
+            result[QStringLiteral("kind")] = kind;
+            result[QStringLiteral("inputId")] = inputId;
+            emit commandFinished(QStringLiteral("input_remove"), result, {});
+        },
+        [this, kind, inputId](const QString& error) {
+            emit commandFinished(
+                QStringLiteral("input_remove"),
+                {{QStringLiteral("kind"), kind},
+                 {QStringLiteral("inputId"), inputId}}, error);
+        });
 }
 
 void SpiralServiceManager::uploadPatch(const QString& directory, const QString& inputId)
 {
     if (!isReady()) { emit inputUploadFinished(inputId, tr("Spiral service is not connected")); return; }
     const quint64 generation = _connectionGeneration;
+    const quint64 transferGeneration = _transferGeneration;
     auto* watcher = new QFutureWatcher<QJsonObject>(this);
     connect(watcher, &QFutureWatcher<QJsonObject>::finished, this,
-            [this, watcher, directory, inputId, generation]() {
+            [this, watcher, directory, inputId, generation, transferGeneration]() {
                 const QJsonObject begin = watcher->result();
                 watcher->deleteLater();
-                if (generation != _connectionGeneration) return;
+                if (generation != _connectionGeneration
+                    || transferGeneration != _transferGeneration) return;
                 if (begin.contains(QStringLiteral("error"))) {
                     emit inputUploadFinished(inputId, begin.value(QStringLiteral("error")).toString());
                     return;
@@ -980,7 +1266,7 @@ void SpiralServiceManager::uploadPatch(const QString& directory, const QString& 
                      },
                      [this, inputId](const QString& error) {
                          emit inputUploadFinished(inputId, error);
-                     });
+                     }, true);
             });
     watcher->setFuture(QtConcurrent::run([directory, inputId]() -> QJsonObject {
         QJsonArray files;
@@ -1011,31 +1297,57 @@ void SpiralServiceManager::uploadJsonInput(const QString& kind, const QString& f
                                            const QString& inputId, const QString& role)
 {
     if (!isReady()) { emit inputUploadFinished(inputId, tr("Spiral service is not connected")); return; }
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        emit inputUploadFinished(inputId, tr("Cannot read %1").arg(filePath));
-        return;
-    }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(&file);
     const QString name = QFileInfo(filePath).fileName();
-    QJsonObject begin{
-        {QStringLiteral("kind"), kind},
-        {QStringLiteral("id"), inputId},
-        {QStringLiteral("files"), QJsonArray{QJsonObject{
-            {QStringLiteral("name"), name},
-            {QStringLiteral("size"), file.size()},
-            {QStringLiteral("sha256"), QString::fromLatin1(hash.result().toHex())},
-        }}},
-    };
-    if (!role.isEmpty()) begin[QStringLiteral("role")] = role;
     const QString baseDir = QFileInfo(filePath).absolutePath();
-    post(QStringLiteral("/session/inputs"), begin, Timeout::Command,
-         [this, baseDir, inputId, name](const QJsonObject& response) {
-             continueUpload(response.value(QStringLiteral("upload_id")).toString(),
-                            inputId, baseDir, {name});
-         },
-         [this, inputId](const QString& error) { emit inputUploadFinished(inputId, error); });
+    const quint64 generation = _connectionGeneration;
+    const quint64 transferGeneration = _transferGeneration;
+    auto* watcher = new QFutureWatcher<QJsonObject>(this);
+    connect(watcher, &QFutureWatcher<QJsonObject>::finished, this,
+            [this, watcher, kind, inputId, role, name, baseDir,
+             generation, transferGeneration]() {
+                const QJsonObject digest = watcher->result();
+                watcher->deleteLater();
+                // Cancellation advances transferGeneration before the
+                // controller terminalizes the operation, so a digest already
+                // running can never begin an upload afterward.
+                if (generation != _connectionGeneration
+                    || transferGeneration != _transferGeneration) return;
+                if (digest.contains(QStringLiteral("error"))) {
+                    emit inputUploadFinished(
+                        inputId, digest.value(QStringLiteral("error")).toString());
+                    return;
+                }
+                QJsonObject begin{
+                    {QStringLiteral("kind"), kind},
+                    {QStringLiteral("id"), inputId},
+                    {QStringLiteral("files"), QJsonArray{QJsonObject{
+                        {QStringLiteral("name"), name},
+                        {QStringLiteral("size"), digest.value(QStringLiteral("size"))},
+                        {QStringLiteral("sha256"), digest.value(QStringLiteral("sha256"))},
+                    }}},
+                };
+                if (!role.isEmpty()) begin[QStringLiteral("role")] = role;
+                post(QStringLiteral("/session/inputs"), begin, Timeout::Command,
+                     [this, baseDir, inputId, name](const QJsonObject& response) {
+                         continueUpload(
+                             response.value(QStringLiteral("upload_id")).toString(),
+                             inputId, baseDir, {name});
+                     },
+                     [this, inputId](const QString& error) {
+                         emit inputUploadFinished(inputId, error);
+                     }, true);
+            });
+    watcher->setFuture(QtConcurrent::run([filePath]() -> QJsonObject {
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly))
+            return {{QStringLiteral("error"), tr("Cannot read %1").arg(filePath)}};
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&file))
+            return {{QStringLiteral("error"), tr("Cannot hash %1").arg(filePath)}};
+        return {{QStringLiteral("size"), file.size()},
+                {QStringLiteral("sha256"),
+                 QString::fromLatin1(hash.result().toHex())}};
+    }));
 }
 
 void SpiralServiceManager::continueUpload(const QString& uploadId, const QString& inputId,
@@ -1048,7 +1360,8 @@ void SpiralServiceManager::continueUpload(const QString& uploadId, const QString
     if (pendingFiles.isEmpty()) {
         post(QStringLiteral("/session/inputs/%1/finalize").arg(uploadId), {}, Timeout::Command,
              [this, inputId](const QJsonObject&) { emit inputUploadFinished(inputId, {}); },
-             [this, inputId](const QString& error) { emit inputUploadFinished(inputId, error); });
+             [this, inputId](const QString& error) { emit inputUploadFinished(inputId, error); },
+             true);
         return;
     }
     const QString name = pendingFiles.takeFirst();
@@ -1064,9 +1377,16 @@ void SpiralServiceManager::continueUpload(const QString& uploadId, const QString
     QFile* fileRaw = file.release();
     auto* reply = _network->put(request, fileRaw);
     fileRaw->setParent(reply);
+    trackTransferReply(reply);
     const quint64 generation = _connectionGeneration;
+    const quint64 transferGeneration = _transferGeneration;
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, uploadId, inputId, baseDir, pendingFiles]() {
+            [this, reply, generation, transferGeneration, uploadId, inputId,
+             baseDir, pendingFiles]() {
+                if (transferGeneration != _transferGeneration) {
+                    reply->deleteLater();
+                    return;
+                }
                 handleReply(reply, generation,
                             [this, uploadId, inputId, baseDir, pendingFiles](const QJsonObject&) {
                                 continueUpload(uploadId, inputId, baseDir, pendingFiles);
@@ -1077,42 +1397,57 @@ void SpiralServiceManager::continueUpload(const QString& uploadId, const QString
             });
 }
 
-void SpiralServiceManager::post(const QString& path, QJsonObject body, Timeout timeout,
-                                std::function<void(const QJsonObject&)> success,
-                                std::function<void(const QString&)> failure)
+QNetworkReply* SpiralServiceManager::post(
+    const QString& path, QJsonObject body, Timeout timeout,
+    std::function<void(const QJsonObject&)> success,
+    std::function<void(const QString&)> failure, bool transfer)
 {
     if (!isReady() && _connectionState != ConnectionState::Connecting) {
         const QString message = tr("Spiral service is not connected");
         if (failure) failure(message); else emit errorOccurred(message);
-        return;
+        return nullptr;
     }
     QNetworkRequest request = makeRequest(path, static_cast<int>(timeout));
     auto* reply = _network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     const quint64 generation = _connectionGeneration;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, success, failure]() {
+    const quint64 transferGeneration = _transferGeneration;
+    if (transfer) trackTransferReply(reply);
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, generation, transferGeneration, transfer, success, failure]() {
+        if (transfer && transferGeneration != _transferGeneration) {
+            reply->deleteLater();
+            return;
+        }
         handleReply(reply, generation, success, failure);
     });
+    return reply;
 }
 
-void SpiralServiceManager::postWithRetry(const QString& path, QJsonObject body, Timeout timeout,
-                                         int retriesLeft,
-                                         std::function<void(const QJsonObject&)> success,
-                                         std::function<void(const QString&)> failure,
-                                         DetailedFailure detailedFailure)
+QNetworkReply* SpiralServiceManager::postWithRetry(
+    const QString& path, QJsonObject body, Timeout timeout, int retriesLeft,
+    std::function<void(const QJsonObject&)> success,
+    std::function<void(const QString&)> failure,
+    DetailedFailure detailedFailure, bool transfer)
 {
     if (!isReady()) {
         const QString message = tr("Spiral service is not connected");
         if (detailedFailure) detailedFailure(message, {});
         else if (failure) failure(message);
         else emit errorOccurred(message);
-        return;
+        return nullptr;
     }
     QNetworkRequest request = makeRequest(path, static_cast<int>(timeout));
     auto* reply = _network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     const quint64 generation = _connectionGeneration;
+    const quint64 transferGeneration = _transferGeneration;
+    if (transfer) trackTransferReply(reply);
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, generation, path, body, timeout, retriesLeft, success,
-             failure, detailedFailure]() {
+             failure, detailedFailure, transfer, transferGeneration]() {
+                if (transfer && transferGeneration != _transferGeneration) {
+                    reply->deleteLater();
+                    return;
+                }
                 const QNetworkReply::NetworkError networkError = reply->error();
                 const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 // When a mutating request times out or the transport drops, it
@@ -1125,14 +1460,18 @@ void SpiralServiceManager::postWithRetry(const QString& path, QJsonObject body, 
                     emit logMessage(tr("Retrying %1 with the same command id (%2 retries left)")
                                         .arg(path).arg(retriesLeft));
                     QTimer::singleShot(1000, this, [this, path, body, timeout, retriesLeft,
-                                                    success, failure, detailedFailure]() {
+                                                    success, failure, detailedFailure,
+                                                    transfer, transferGeneration]() {
+                        if (transfer && transferGeneration != _transferGeneration)
+                            return;
                         postWithRetry(path, body, timeout, retriesLeft - 1, success,
-                                      failure, detailedFailure);
+                                      failure, detailedFailure, transfer);
                     });
                     return;
                 }
                 handleReply(reply, generation, success, failure, detailedFailure);
             });
+    return reply;
 }
 
 void SpiralServiceManager::get(const QString& path, Timeout timeout,
@@ -1169,23 +1508,27 @@ void SpiralServiceManager::handleReply(QNetworkReply* reply, quint64 generation,
     const QNetworkReply::NetworkError networkError = reply->error();
     const QString networkErrorString = reply->errorString();
     const QJsonDocument document = QJsonDocument::fromJson(bytes);
+    const QJsonObject safeDocument =
+        redactCredential(document.object(), _credential).toObject();
     reply->deleteLater();
     // Replies belonging to an obsolete connection generation are ignored.
     if (generation != _connectionGeneration) return;
     if (networkError != QNetworkReply::NoError && http == 0) {
         // Unreachable / timeout: distinguish from service-reported errors.
-        const QString message = tr("Spiral service is unreachable: %1").arg(networkErrorString);
+        const QString message = redactCredential(
+            tr("Spiral service is unreachable: %1").arg(networkErrorString),
+            _credential);
         if (detailedFailure) detailedFailure(message, {});
         else if (failure) failure(message);
         else emit errorOccurred(message);
         return;
     }
     if (!document.isObject() || http >= 400) {
-        QString message = document.object().value(QStringLiteral("error")).toString(
+        QString message = safeDocument.value(QStringLiteral("error")).toString(
             networkErrorString.isEmpty() ? tr("Invalid Spiral service response") : networkErrorString);
         if (http == 401)
             message = tr("Unauthorized: the Spiral service rejected the API key. %1").arg(message);
-        const QJsonArray details = document.object().value(QStringLiteral("details")).toArray();
+        const QJsonArray details = safeDocument.value(QStringLiteral("details")).toArray();
         QStringList detailLines;
         for (const QJsonValue& value : details) {
             const QJsonObject detail = value.toObject();
@@ -1195,12 +1538,13 @@ void SpiralServiceManager::handleReply(QNetworkReply* reply, quint64 generation,
                 detailLines.push_back(field.isEmpty() ? description : QStringLiteral("%1: %2").arg(field, description));
         }
         if (!detailLines.isEmpty()) message += QStringLiteral("\n") + detailLines.join(QStringLiteral("\n"));
-        if (detailedFailure) detailedFailure(message, document.object());
+        message = redactCredential(message, _credential);
+        if (detailedFailure) detailedFailure(message, safeDocument);
         else if (failure) failure(message);
         else emit errorOccurred(message);
         return;
     }
-    if (success) success(document.object());
+    if (success) success(safeDocument);
 }
 
 void SpiralServiceManager::pollStatus()
@@ -1247,6 +1591,9 @@ void SpiralServiceManager::pollEvents()
             _eventsInFlight = false;
             if (generation != _connectionGeneration) return;
             _eventFailures = 0;
+            QJsonObject streamStatus = response;
+            streamStatus.remove(QStringLiteral("events"));
+            emit eventStreamStatus(streamStatus);
             if (response.value(QStringLiteral("cursor_reset")).toBool())
                 _lastEventCursor = 0;
             const qint64 dropped = response.value(QStringLiteral("dropped")).toInteger();
@@ -1261,10 +1608,12 @@ void SpiralServiceManager::pollEvents()
             }
             const QJsonArray events = response.value(QStringLiteral("events")).toArray();
             for (const QJsonValue& value : events) {
-                const QJsonObject event = value.toObject();
+                const QJsonObject event =
+                    redactCredential(value, _credential).toObject();
                 const qint64 sequence = event.value(QStringLiteral("sequence")).toInteger();
                 if (sequence <= _lastEventCursor) continue;
                 _lastEventCursor = sequence;
+                emit structuredEvent(event);
                 if (event.value(QStringLiteral("severity")).toString()
                         == QLatin1String("error")) {
                     // Popups are reserved for error severity; the handler
@@ -1352,7 +1701,8 @@ void SpiralServiceManager::syncArtifacts(const QJsonObject& status)
                 if (entryPath.isEmpty()) {
                     // 410 Gone means a newer preview exists; the next status
                     // poll carries its reference. Anything else is reported.
-                    if (!gone) emit errorOccurred(error);
+                    if (!gone)
+                        emit errorOccurred(redactCredential(error, _credential));
                     return;
                 }
                 // Previews are installed in order; a stale download is ignored.
@@ -1387,6 +1737,6 @@ void SpiralServiceManager::fetchPreviewFile(const QString& relativeName,
                 return;
             done(localPath,
                  gone ? tr("The Spiral preview was pruned before the file was downloaded")
-                      : error);
+                      : redactCredential(error, _credential));
         });
 }

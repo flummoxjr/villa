@@ -12,8 +12,11 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QtConcurrent/QtConcurrent>
+
+#include <utility>
 
 namespace {
 constexpr int kManifestTimeoutMs = 30000;
@@ -22,16 +25,46 @@ constexpr qint64 kMaxDeclaredTotalBytes = 64LL * 1024 * 1024 * 1024;
 constexpr int kMaxFiles = 4096;
 const QString kManifestCopyName = QStringLiteral(".artifact-manifest.json");
 
+bool isSafeOpaqueId(const QString& value)
+{
+    static const QRegularExpression safeId(
+        QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"));
+    return safeId.match(value).hasMatch();
+}
+
+bool isSafePortableComponent(const QString& part)
+{
+    if (part.isEmpty() || part.size() > 255
+        || part == QStringLiteral(".") || part == QStringLiteral("..")
+        || part.endsWith(QLatin1Char('.')) || part.endsWith(QLatin1Char(' '))) {
+        return false;
+    }
+    for (const QChar character : part) {
+        if (character.unicode() < 0x20 || character == QChar(0x7f)
+            // '#' and '%' are legal on some filesystems but ambiguous when
+            // the relative name is transported as an HTTP path. The service
+            // artifact format deliberately uses a portable safe subset.
+            || QStringLiteral("<>:\"|?*#%").contains(character)) {
+            return false;
+        }
+    }
+    const QString stem = part.section(QLatin1Char('.'), 0, 0).toUpper();
+    static const QRegularExpression windowsDevice(
+        QStringLiteral("^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$"));
+    return !windowsDevice.match(stem).hasMatch();
+}
+
 bool isSafeRelativeName(const QString& name)
 {
-    if (name.isEmpty() || name.size() > 1024 || name.startsWith(QLatin1Char('/'))
-        || name.contains(QLatin1Char('\\')))
+    if (name.isEmpty() || name.size() > 1024 || QDir::isAbsolutePath(name)
+        || name.startsWith(QLatin1Char('/')) || name.contains(QLatin1Char('\\'))
+        || QRegularExpression(QStringLiteral("^[A-Za-z]:")).match(name).hasMatch()) {
         return false;
+    }
     const QStringList parts = name.split(QLatin1Char('/'));
     if (parts.size() > 8) return false;
     for (const QString& part : parts) {
-        if (part.isEmpty() || part == QStringLiteral(".") || part == QStringLiteral(".."))
-            return false;
+        if (!isSafePortableComponent(part)) return false;
         if (part == kManifestCopyName) return false;
     }
     return true;
@@ -66,8 +99,13 @@ struct SpiralArtifactCache::FetchJob
 
 SpiralArtifactCache::SpiralArtifactCache(QObject* parent) : QObject(parent) {}
 
+SpiralArtifactCache::SpiralArtifactCache(const QString& cacheRoot, QObject* parent)
+    : QObject(parent), _cacheRootOverride(cacheRoot)
+{}
+
 QString SpiralArtifactCache::cacheRoot() const
 {
+    if (!_cacheRootOverride.isEmpty()) return _cacheRootOverride;
     return QDir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation))
         .filePath(QStringLiteral("spiral"));
 }
@@ -76,17 +114,55 @@ void SpiralArtifactCache::setEndpoint(const QString& fingerprint,
                                       QNetworkAccessManager* network,
                                       RequestFactory requestFactory)
 {
-    _fingerprint = fingerprint;
+    cancelInFlight();
+    _fingerprint = isSafeOpaqueId(fingerprint) ? fingerprint : QString{};
     _network = network;
     _requestFactory = std::move(requestFactory);
-    ++_generation;
 }
 
 void SpiralArtifactCache::clearEndpoint()
 {
+    cancelInFlight();
     _network = nullptr;
     _requestFactory = {};
+}
+
+void SpiralArtifactCache::cancelInFlight()
+{
     ++_generation;
+    const auto replies = _replies;
+    _replies.clear();
+    for (QNetworkReply* reply : replies) {
+        if (!reply) continue;
+        QObject::disconnect(reply, nullptr, this, nullptr);
+        reply->abort();
+        reply->deleteLater();
+    }
+    const auto partialPaths = _partialPaths;
+    _partialPaths.clear();
+    for (const QString& path : partialPaths) {
+        const QFileInfo info(path);
+        if (info.isDir()) QDir(path).removeRecursively();
+        else QFile::remove(path);
+    }
+}
+
+void SpiralArtifactCache::trackReply(QNetworkReply* reply)
+{
+    if (!reply) return;
+    _replies.insert(reply);
+    connect(reply, &QObject::destroyed, this,
+            [this, reply]() { _replies.remove(reply); });
+}
+
+void SpiralArtifactCache::trackPartialPath(const QString& path)
+{
+    if (!path.isEmpty()) _partialPaths.insert(path);
+}
+
+void SpiralArtifactCache::forgetPartialPath(const QString& path)
+{
+    _partialPaths.remove(path);
 }
 
 bool SpiralArtifactCache::validateManifest(const QJsonObject& manifest, QString* error)
@@ -101,23 +177,41 @@ bool SpiralArtifactCache::validateManifest(const QJsonObject& manifest, QString*
         return false;
     }
     qint64 total = 0;
+    QSet<QString> names;
+    bool entryPointDeclared = false;
+    const QString entryPoint = manifest.value(QStringLiteral("entry_point")).toString();
     for (const QJsonValue& value : files) {
         const QJsonObject entry = value.toObject();
         const QString name = entry.value(QStringLiteral("name")).toString();
         const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
-        const QString sha = entry.value(QStringLiteral("sha256")).toString();
-        if (!isSafeRelativeName(name) || size < 0 || sha.size() != 64) {
+        const QString sha = entry.value(QStringLiteral("sha256")).toString().toLower();
+        static const QRegularExpression sha256(
+            QStringLiteral("^[0-9a-f]{64}$"));
+        if (!isSafeRelativeName(name) || size < 0
+            || !sha256.match(sha).hasMatch()) {
             *error = QObject::tr("Artifact manifest contains an unsafe or malformed entry (%1)").arg(name);
+            return false;
+        }
+        for (const QString& existing : std::as_const(names)) {
+            if (name == existing || name.startsWith(existing + QLatin1Char('/'))
+                || existing.startsWith(name + QLatin1Char('/'))) {
+                *error = QObject::tr(
+                    "Artifact manifest contains duplicate or conflicting paths");
+                return false;
+            }
+        }
+        names.insert(name);
+        entryPointDeclared = entryPointDeclared || name == entryPoint;
+        if (size > kMaxDeclaredTotalBytes - total) {
+            *error = QObject::tr("Artifact manifest declares an unreasonable total size");
             return false;
         }
         total += size;
     }
-    if (total > kMaxDeclaredTotalBytes) {
-        *error = QObject::tr("Artifact manifest declares an unreasonable total size");
-        return false;
-    }
-    const QString entryPoint = manifest.value(QStringLiteral("entry_point")).toString();
-    if (!isSafeRelativeName(entryPoint)) {
+    if (!isSafeRelativeName(entryPoint) || !entryPointDeclared
+        || (manifest.value(QStringLiteral("kind")).toString()
+                == QLatin1String("spiral-preview")
+            && isDeferredPreviewFile(entryPoint))) {
         *error = QObject::tr("Artifact manifest has an unsafe entry point");
         return false;
     }
@@ -139,8 +233,8 @@ void SpiralArtifactCache::fetchArtifact(const QString& sessionId, const QString&
         done({}, tr("No Spiral service connection"), false);
         return;
     }
-    static const QRegularExpression safeId(QStringLiteral("^[A-Za-z0-9._-]+$"));
-    if (!safeId.match(artifactId).hasMatch() || !safeId.match(sessionId).hasMatch()) {
+    if (_fingerprint.isEmpty() || !isSafeOpaqueId(artifactId)
+        || !isSafeOpaqueId(sessionId)) {
         done({}, tr("Malformed artifact reference"), false);
         return;
     }
@@ -171,9 +265,12 @@ void SpiralArtifactCache::fetchArtifact(const QString& sessionId, const QString&
         QDir(job->finalDir).removeRecursively();
     }
 
+    trackPartialPath(job->partialDir);
+
     QNetworkRequest request = _requestFactory(
         QStringLiteral("/artifacts/%1/manifest").arg(artifactId), kManifestTimeoutMs);
     auto* reply = _network->get(request);
+    trackReply(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, job]() {
         const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray bytes = reply->readAll();
@@ -223,8 +320,8 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
         done({}, tr("No Spiral service connection"), false);
         return;
     }
-    static const QRegularExpression safeId(QStringLiteral("^[A-Za-z0-9._-]+$"));
-    if (!safeId.match(artifactId).hasMatch() || !safeId.match(sessionId).hasMatch()
+    if (_fingerprint.isEmpty() || !isSafeOpaqueId(artifactId)
+        || !isSafeOpaqueId(sessionId)
         || !isSafeRelativeName(relativeName)) {
         done({}, tr("Malformed artifact file reference"), false);
         return;
@@ -265,14 +362,15 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
     }
 
     auto verify = [this, generation, relativeName, declaredSize, declaredSha,
-                   targetPath, done](const QString& path, bool publish) {
+                   targetPath, partialPath, done](const QString& path, bool publish) {
         auto* watcher = new QFutureWatcher<QString>(this);
         connect(watcher, &QFutureWatcher<QString>::finished, this,
-                [this, watcher, generation, targetPath, path, publish, done]() {
+                [this, watcher, generation, targetPath, partialPath, path, publish, done]() {
             const QString error = watcher->result();
             watcher->deleteLater();
             if (generation != _generation) return;
             if (!error.isEmpty()) {
+                forgetPartialPath(partialPath);
                 QFile::remove(path);
                 done({}, error, false);
                 return;
@@ -280,10 +378,12 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
             if (publish) {
                 QFile::remove(targetPath);
                 if (!QFile::rename(path, targetPath)) {
+                    forgetPartialPath(partialPath);
                     done({}, tr("Could not publish the downloaded artifact file"), false);
                     return;
                 }
             }
+            forgetPartialPath(partialPath);
             done(targetPath, {}, false);
         });
         watcher->setFuture(QtConcurrent::run(
@@ -305,8 +405,10 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
     }
 
     QFile::remove(partialPath);
+    trackPartialPath(partialPath);
     auto file = std::make_shared<QFile>(partialPath);
     if (!file->open(QIODevice::WriteOnly)) {
+        forgetPartialPath(partialPath);
         done({}, tr("Could not open cache file %1").arg(relativeName), false);
         return;
     }
@@ -314,6 +416,7 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
         QStringLiteral("/artifacts/%1/files/%2").arg(artifactId, relativeName),
         kFileTimeoutMs);
     QNetworkReply* reply = _network->get(request);
+    trackReply(reply);
     connect(reply, &QNetworkReply::readyRead, this, [reply, file]() {
         file->write(reply->readAll());
     });
@@ -329,6 +432,7 @@ void SpiralArtifactCache::fetchFile(const QString& sessionId, const QString& art
         reply->deleteLater();
         if (generation != _generation) return;
         if (!ok) {
+            forgetPartialPath(partialPath);
             QFile::remove(partialPath);
             done({}, gone ? tr("Artifact was pruned by the service")
                           : tr("Downloading artifact file failed: %1").arg(errorText),
@@ -355,6 +459,7 @@ void SpiralArtifactCache::startNextFile(const std::shared_ptr<FetchJob>& job)
         QDir().mkpath(QFileInfo(job->finalDir).absolutePath());
         QDir dir;
         if (QFileInfo::exists(job->finalDir)) QDir(job->finalDir).removeRecursively();
+        forgetPartialPath(job->partialDir);
         if (!dir.rename(job->partialDir, job->finalDir)) {
             finishJob(job, tr("Could not publish the artifact cache directory"));
             return;
@@ -400,6 +505,7 @@ void SpiralArtifactCache::startNextFile(const std::shared_ptr<FetchJob>& job)
     if (existing > 0 && existing < declaredSize)
         request.setRawHeader("Range", QStringLiteral("bytes=%1-").arg(existing).toUtf8());
     QNetworkReply* reply = existing == declaredSize ? nullptr : _network->get(request);
+    trackReply(reply);
 
     auto streamedDigest = std::make_shared<QString>();
     auto verifyAndContinue = [this, job, name, declaredSize, declaredSha,
@@ -486,6 +592,7 @@ void SpiralArtifactCache::finishJob(const std::shared_ptr<FetchJob>& job,
                                     const QString& error, bool gone)
 {
     // Keep the partial directory: verified complete files resume a later fetch.
+    forgetPartialPath(job->partialDir);
     emit fetchProgress(job->artifactId, QStringLiteral("failed"), QString(),
                        job->filesComplete, job->totalFiles,
                        job->bytesComplete, job->totalBytes);
@@ -495,7 +602,7 @@ void SpiralArtifactCache::finishJob(const std::shared_ptr<FetchJob>& job,
 void SpiralArtifactCache::pruneSession(const QString& sessionId, int keep,
                                        const QStringList& pinned)
 {
-    if (_fingerprint.isEmpty()) return;
+    if (_fingerprint.isEmpty() || !isSafeOpaqueId(sessionId)) return;
     const QDir sessionDir(QDir(cacheRoot()).filePath(_fingerprint + QLatin1Char('/') + sessionId));
     if (!sessionDir.exists()) return;
     QFileInfoList entries = sessionDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot,

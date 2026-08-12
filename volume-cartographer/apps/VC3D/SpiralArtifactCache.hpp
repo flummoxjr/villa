@@ -2,6 +2,7 @@
 
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QUrl>
 
@@ -9,6 +10,7 @@
 #include <memory>
 
 class QNetworkAccessManager;
+class QNetworkReply;
 class QNetworkRequest;
 
 // Downloads immutable service artifacts (previews and checkpoints) into a
@@ -28,6 +30,9 @@ public:
                                                  bool gone)>;
 
     explicit SpiralArtifactCache(QObject* parent = nullptr);
+    // Isolated cache root for tests and embedded controllers that must not use
+    // the process-wide QStandardPaths location.
+    SpiralArtifactCache(const QString& cacheRoot, QObject* parent = nullptr);
 
     // The fingerprint identifies the endpoint on disk and must not contain the
     // API key; requests are built by the owning service manager so artifact
@@ -35,6 +40,10 @@ public:
     void setEndpoint(const QString& fingerprint, QNetworkAccessManager* network,
                      RequestFactory requestFactory);
     void clearEndpoint();
+    // Abort and invalidate in-flight jobs without forgetting the authenticated
+    // endpoint. Active partial files are removed and no completion callback is
+    // run; completed, atomically published cache entries are untouched.
+    void cancelInFlight();
 
     // Fetch (or reuse) an artifact; calls back with the local path of its
     // entry-point file. `gone` reports 410: skip to the newest artifact.
@@ -62,11 +71,17 @@ private:
     struct FetchJob;
     void startNextFile(const std::shared_ptr<FetchJob>& job);
     void finishJob(const std::shared_ptr<FetchJob>& job, const QString& error, bool gone = false);
+    void trackReply(QNetworkReply* reply);
+    void trackPartialPath(const QString& path);
+    void forgetPartialPath(const QString& path);
     static bool validateManifest(const QJsonObject& manifest, QString* error);
     static bool isDeferredPreviewFile(const QString& name);
 
     QString _fingerprint;
+    QString _cacheRootOverride;
     QNetworkAccessManager* _network = nullptr;
     RequestFactory _requestFactory;
     quint64 _generation = 0; // invalidates in-flight jobs when the endpoint changes
+    QSet<QNetworkReply*> _replies;
+    QSet<QString> _partialPaths;
 };

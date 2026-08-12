@@ -7,10 +7,13 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 
 #include <functional>
+#include <atomic>
+#include <memory>
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -59,11 +62,18 @@ public:
     QJsonObject advertisedDataset() const { return _advertisedDataset; }
     const SpiralServiceProfile& profile() const { return _profile; }
     bool ownsProcess() const;
+    // Shared validation for saved GUI profiles and ephemeral bridge
+    // connections. Only credential-free HTTP(S) base endpoints are accepted.
+    static bool isSafeDirectEndpoint(const QUrl& endpoint);
 
     // Rebuild the always-loaded session: the service holds one from
     // startup, so this replaces it rather than creating it. It is also the
     // only verb that may change the model domain or structural config.
     void rebuildSession(QJsonObject request);
+    // Agent Bridge requests are already validated and deliberately remain
+    // opaque so service additions do not require a VC3D release. The manager
+    // adds only its idempotency token.
+    void rebuildOpaque(QJsonObject request);
     // Rebuild from the service's own launch defaults, ignoring any autosave.
     // This is how a service stuck in Error recovers.
     void rebuildWithDefaults();
@@ -103,6 +113,11 @@ public:
     // accepted by the cache.
     void fetchPreviewFile(const QString& relativeName,
                           FetchPreviewFileCallback done);
+    // Abort only client-side transfer work. These deliberately do not
+    // disconnect from, or stop, the Spiral service.
+    void cancelCheckpointDownload();
+    void cancelInputUpload();
+    void cancelClientTransfers();
 
 signals:
     void connectionStateChanged(SpiralServiceManager::ConnectionState state,
@@ -137,6 +152,18 @@ signals:
                                const QString& message);
     void inputUploadFinished(const QString& inputId, const QString& error);
     void commitInputsFinished(const QStringList& committedIds, const QString& error);
+    // The application-lifetime controller consumes the original service
+    // record before the manager turns it into a human-readable console line.
+    // No authentication material is present in service event records.
+    void structuredEvent(const QJsonObject& event);
+    // Metadata for overrun/reset handling belongs to the event stream rather
+    // than to any formatted log line.
+    void eventStreamStatus(const QJsonObject& status);
+    // Completion of an accepted HTTP command. Long-running run/preview
+    // operations remain authoritative through status/preview signals; this
+    // signal records acceptance or a request-level failure.
+    void commandFinished(const QString& kind, const QJsonObject& result,
+                         const QString& error);
     void logMessage(const QString& message);
     void errorOccurred(const QString& message);
 
@@ -163,14 +190,16 @@ private:
     void beginHandshake();
     void handleHealth(const QJsonObject& health);
     QNetworkRequest makeRequest(const QString& path, int timeoutMs) const;
-    void post(const QString& path, QJsonObject body, Timeout timeout,
-              std::function<void(const QJsonObject&)> success = {},
-              std::function<void(const QString&)> failure = {});
-    void postWithRetry(const QString& path, QJsonObject body, Timeout timeout,
-                       int retriesLeft,
-                       std::function<void(const QJsonObject&)> success,
-                       std::function<void(const QString&)> failure = {},
-                       DetailedFailure detailedFailure = {});
+    QNetworkReply* post(const QString& path, QJsonObject body, Timeout timeout,
+                        std::function<void(const QJsonObject&)> success = {},
+                        std::function<void(const QString&)> failure = {},
+                        bool transfer = false);
+    QNetworkReply* postWithRetry(const QString& path, QJsonObject body, Timeout timeout,
+                                 int retriesLeft,
+                                 std::function<void(const QJsonObject&)> success,
+                                 std::function<void(const QString&)> failure = {},
+                                 DetailedFailure detailedFailure = {},
+                                 bool transfer = false);
     void get(const QString& path, Timeout timeout,
              std::function<void(const QJsonObject&)> success,
              std::function<void(const QString&)> failure = {});
@@ -196,6 +225,8 @@ private:
     void sendRebuildRequest(QJsonObject request);
     void sendLoadCheckpoint(QJsonObject body, const QString& hostPath,
                             const QString& localPath);
+    void trackTransferReply(QNetworkReply* reply);
+    void cancelTransferReplies();
     // Streams a client-local resume checkpoint into the service's
     // uploaded-checkpoints directory and reports the resulting host path.
     void uploadCheckpointForResume(const QString& localPath,
@@ -239,4 +270,7 @@ private:
     qint64 _previewSequence = 0;
     QString _lastPreviewLocalPath;
     QString _synchronizedSessionId;
+    quint64 _transferGeneration = 0;
+    QSet<QNetworkReply*> _transferReplies;
+    std::shared_ptr<std::atomic_bool> _checkpointCopyCancel;
 };
