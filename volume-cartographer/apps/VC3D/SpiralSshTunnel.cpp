@@ -1,6 +1,7 @@
 #include "SpiralSshTunnel.hpp"
 
 #include <QStandardPaths>
+#include <QRegularExpression>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -18,6 +19,23 @@ SpiralSshTunnel::SpiralSshTunnel(QObject* parent) : QObject(parent)
 }
 
 SpiralSshTunnel::~SpiralSshTunnel() { stop(); }
+
+bool SpiralSshTunnel::isSafeDestination(const QString& destination)
+{
+    if (destination.isEmpty() || destination.size() > 1024
+        || destination != destination.trimmed()
+        || destination.startsWith(QLatin1Char('-'))) {
+        return false;
+    }
+    // SSH config aliases and DNS names use the first host alternative;
+    // bracketed and unbracketed IPv6 literals use the remaining alternatives.
+    // Deliberately exclude whitespace, control characters, '=', commas, and
+    // shell punctuation even though QProcess itself does not invoke a shell.
+    static const QRegularExpression safeDestination(QStringLiteral(
+        "^(?:[A-Za-z0-9_][A-Za-z0-9_.+-]*@)?"
+        "(?:[A-Za-z0-9_][A-Za-z0-9_.:-]*|\\[[A-Za-z0-9_.:%-]+\\])$"));
+    return safeDestination.match(destination).hasMatch();
+}
 
 QString SpiralSshTunnel::sshExecutable()
 {
@@ -57,6 +75,12 @@ bool SpiralSshTunnel::isRunning() const
 
 void SpiralSshTunnel::start(const QString& destination, int remoteServicePort)
 {
+    if (!isSafeDestination(destination)) {
+        emit failed(FailureKind::Other,
+                    tr("The SSH destination is invalid; use a host, SSH alias, or "
+                       "[user@]host without command-line options."));
+        return;
+    }
     stop();
     const QString ssh = sshExecutable();
     if (ssh.isEmpty()) {
@@ -179,6 +203,11 @@ void SpiralSshTunnel::stop()
 void SpiralSshTunnel::readRemoteFile(const QString& destination, const QString& remotePath,
                                      std::function<void(const QString&, const QString&)> done)
 {
+    if (!isSafeDestination(destination)) {
+        done({}, tr("The SSH destination is invalid; use a host, SSH alias, or "
+                    "[user@]host without command-line options."));
+        return;
+    }
     const QString ssh = sshExecutable();
     if (ssh.isEmpty()) {
         done({}, tr("No OpenSSH client (ssh) was found on this computer."));

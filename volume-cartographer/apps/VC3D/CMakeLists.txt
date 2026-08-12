@@ -205,6 +205,8 @@ set(srcs
     SpiralBrushController.hpp
     SpiralPointChain.cpp
     SpiralPointChain.hpp
+    SpiralController.cpp
+    SpiralController.hpp
     SpiralServiceManager.cpp
     SpiralServiceManager.hpp
     SpiralServiceProfile.hpp

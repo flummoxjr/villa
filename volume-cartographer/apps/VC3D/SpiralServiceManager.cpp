@@ -493,8 +493,12 @@ void SpiralServiceManager::startLocalProcess()
                     if (code != 0) emit errorOccurred(tr("Spiral service exited with code %1").arg(code));
                 });
     }
-    _credential = QString::number(QRandomGenerator::global()->generate64(), 16)
-        + QString::number(QRandomGenerator::global()->generate64(), 16);
+    // Bearer credentials require the OS-backed system generator, not Qt's
+    // fast application-global pseudo-random stream.
+    auto* systemRandom = QRandomGenerator::system();
+    _credential = QStringLiteral("%1%2")
+        .arg(systemRandom->generate64(), 16, 16, QLatin1Char('0'))
+        .arg(systemRandom->generate64(), 16, 16, QLatin1Char('0'));
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     const QString moduleDir = QFileInfo(service).absolutePath();
     const QString oldPythonPath = environment.value(QStringLiteral("PYTHONPATH"));

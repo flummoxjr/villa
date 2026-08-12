@@ -50,6 +50,34 @@ add_test(NAME spiral_reload_comparison COMMAND test_spiral_reload_comparison)
 vc_register_test_target(test_spiral_reload_comparison)
 vc_register_ctest(spiral_reload_comparison test_spiral_reload_comparison)
 
+add_executable(test_spiral_controller
+    test_spiral_controller.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralController.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralController.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralServiceManager.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralServiceManager.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralArtifactCache.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralArtifactCache.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralSshTunnel.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/SpiralSshTunnel.hpp)
+
+set_target_properties(test_spiral_controller PROPERTIES
+    AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+
+target_include_directories(test_spiral_controller PRIVATE
+    ${PROJECT_SOURCE_DIR}/apps/VC3D)
+
+target_link_libraries(test_spiral_controller PRIVATE
+    Qt6::Concurrent
+    Qt6::Core
+    Qt6::Network
+    Qt6::Test
+    Qt6::Widgets)
+
+add_test(NAME spiral_controller COMMAND test_spiral_controller)
+vc_register_test_target(test_spiral_controller)
+vc_register_ctest(spiral_controller test_spiral_controller)
+
 add_executable(test_seeding_batch_tracker
     test_seeding_batch_tracker.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/SeedingBatchTracker.cpp)

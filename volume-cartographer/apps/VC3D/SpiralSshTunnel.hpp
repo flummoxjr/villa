@@ -20,6 +20,11 @@ public:
     explicit SpiralSshTunnel(QObject* parent = nullptr);
     ~SpiralSshTunnel() override;
 
+    // OpenSSH treats a destination beginning with '-' as another command-line
+    // option. Accept only the concrete [user@]host/SSH-alias forms VC3D
+    // supports so profile data can never inject options such as ProxyCommand.
+    static bool isSafeDestination(const QString& destination);
+
     void start(const QString& destination, int remoteServicePort);
     void stop();
     bool isRunning() const;
