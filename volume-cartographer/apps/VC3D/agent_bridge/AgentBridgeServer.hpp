@@ -17,7 +17,9 @@
 #include <QStringList>
 
 #include <deque>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -220,6 +222,18 @@ private:
     QJsonObject handleLasagnaCancel(const QJsonValue& params);
     QJsonObject handleLasagnaSelectOutputSegment(const QJsonValue& params);
     QJsonObject handleLasagnaRepeatLast(const QJsonValue& params);
+    QJsonObject handleManagerMachine(
+        const QString& action,
+        const QJsonValue& params,
+        int timeoutMs = 30000);
+    QJsonObject handleManagerAttachRun(const QJsonValue& params);
+    QJsonObject handleLasagnaAttachManifest(const QJsonValue& params);
+    void startLasagnaAttachment(
+        int deferredToken,
+        const QString& location,
+        bool fiberInference,
+        bool select,
+        const QJsonObject& managedSource = {});
     QJsonObject handleWorkspaceSwitch(const QJsonValue& params);
     // Atlas RPCs.
     QJsonObject handleAtlasOpen(const QJsonValue& params);
@@ -246,6 +260,7 @@ private:
     QJsonObject handleFiberCreateAtlas(const QJsonValue& params);
     QJsonObject handleFiberExport(const QJsonValue& params);
     QJsonObject handleFiberImport(const QJsonValue& params);
+    QJsonObject handleFiberTraceMetric(const QJsonValue& params);
     // Tags, seeding, push/pull, and tracing.
     QJsonObject handleTagsSet(const QJsonValue& params);
     QJsonObject handleSeedingSetWindingAnnotationMode(const QJsonValue& params);
@@ -343,7 +358,8 @@ private:
     const JobRecord* jobById(const QString& jobId) const;
     void broadcastJobProgress(JobRecord& job, const QString& phase,
                               const QString& messageOverride = QString(),
-                              std::optional<bool> success = std::nullopt);
+                              std::optional<bool> success = std::nullopt,
+                              const QJsonObject& details = {});
     QJsonObject jobStatusJson(const JobRecord& job) const;
     // Throws -32004 (with data.source) when a job of `source` is already active.
     void requireSourceIdle(const QString& source) const;
@@ -432,6 +448,9 @@ private:
     // completeCatalogOpenJob to build the result body. Single-threaded GUI, at
     // most one "catalog" job, so a scalar is race-free.
     QString _catalogOpenSampleId;
+    // Cooperative cancellation token for the one allowed fiber-metric job.
+    // Worker callbacks only touch the atomic; bridge state stays GUI-thread-only.
+    std::shared_ptr<std::atomic_bool> _fiberMetricCancel;
 
     // Deferred-response bookkeeping and the per-request context dispatch() sets
     // before invoking a handler (so a handler can stash the caller).

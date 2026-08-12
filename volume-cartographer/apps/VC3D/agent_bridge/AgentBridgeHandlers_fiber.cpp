@@ -16,6 +16,7 @@
 #include <QMdiSubWindow>
 #include <QPixmap>
 #include <QPointF>
+#include <QStatusBar>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVector3D>
@@ -37,9 +38,12 @@
 #include "LineAnnotationController.hpp"
 #include "LineAnnotationDialog.hpp"
 #include "MenuActionController.hpp"
+#include "OpenDataCoordinateIdentity.hpp"
+#include "OpenDataLasagna.hpp"
 #include "OpenDataManifest.hpp"
 #include "OpenDataSampleProject.hpp"
 #include "OpenDataSegmentCache.hpp"
+#include "RemoteVolumeCachePaths.hpp"
 #include "SeedingWidget.hpp"
 #include "SegmentationCommandHandler.hpp"
 #include "SurfacePanelController.hpp"
@@ -58,6 +62,9 @@
 #include "vc/core/types/Segmentation.hpp"
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/types/VolumePkg.hpp"
+#include "vc/core/util/RemoteUrl.hpp"
+#include "vc/fiber_tracer/FiberTraceMetric.hpp"
+#include "vc/lasagna/Dataset.hpp"
 #include "vc/ui/VCCollection.hpp"
 
 
@@ -114,6 +121,158 @@ uint64_t jsonToFiberId(const QJsonValue& value, const char* paramName)
     throw AgentBridgeError{-32602,
         QStringLiteral("%1 is required (fiber id as a string)")
             .arg(QLatin1String(paramName)), data};
+}
+
+std::string resolveProjectLocation(const std::string& location,
+                                   const VolumePkg& pkg)
+{
+    if (location.empty() || vc::project::isLocationRemote(location))
+        return location;
+    return vc::project::resolveLocalPath(
+        location, pkg.path().parent_path()).string();
+}
+
+struct ManifestCoordinateLookup {
+    std::optional<vc3d::opendata::CoordinateIdentity> coordinate;
+    bool ambiguous = false;
+    bool matchedOpenDataEntry = false;
+};
+
+ManifestCoordinateLookup coordinateForManifestLocation(
+    const vc3d::opendata::OpenDataManifest* manifest,
+    const std::vector<vc::project::Entry>& entries,
+    const std::string& location,
+    const std::filesystem::path& projectDirectory = {})
+{
+    ManifestCoordinateLookup result;
+    const auto addCoordinate = [&result](
+        std::optional<vc3d::opendata::CoordinateIdentity> candidate) {
+        if (!candidate)
+            return;
+        if (candidate->sourcePath.empty() ||
+            !std::isfinite(candidate->sourceOriginalResolution) ||
+            !(candidate->sourceOriginalResolution > 0.0)) {
+            return;
+        }
+        const double resolutionTolerance = 1.0e-9 * std::max({
+            1.0,
+            std::abs(candidate->sourceOriginalResolution),
+            result.coordinate
+                ? std::abs(result.coordinate->sourceOriginalResolution)
+                : 0.0,
+        });
+        if (result.coordinate &&
+            (result.coordinate->coordinateSpace != candidate->coordinateSpace ||
+             !vc::core::util::openDataCoordinatesShareBase(
+                 *result.coordinate, *candidate) ||
+             std::abs(result.coordinate->sourceOriginalResolution -
+                      candidate->sourceOriginalResolution) >
+                 resolutionTolerance)) {
+            result.ambiguous = true;
+            return;
+        }
+        result.coordinate = candidate;
+    };
+
+    for (const auto& entry : entries) {
+        if (vc3d::opendata::lasagnaEntryMatchesManifestLocation(
+                entry, location, projectDirectory)) {
+            if (vc::project::hasEntryTag(
+                    entry, vc3d::opendata::kOpenDataLasagnaEntryTag)) {
+                result.matchedOpenDataEntry = true;
+            }
+            addCoordinate(
+                vc3d::opendata::coordinateIdentityFromTags(entry.tags));
+        }
+    }
+    if (!manifest)
+        return result;
+    const auto matches = vc3d::opendata::findOpenDataLasagnaManifestMatches(
+        *manifest, location);
+    if (matches.size() > 1) {
+        result.ambiguous = true;
+        return result;
+    }
+    if (matches.empty())
+        return result;
+    addCoordinate(
+        vc3d::opendata::coordinateIdentityForOpenDataLasagnaManifestMatch(
+            matches.front()));
+    return result;
+}
+
+QJsonValue finiteJson(double value)
+{
+    return std::isfinite(value) ? QJsonValue(value)
+                                : QJsonValue(QJsonValue::Null);
+}
+
+QJsonObject fiberMetricResultJson(
+    const vc::fiber_tracer::FiberTraceMetricResult& output)
+{
+    const auto& metric = output.metric;
+    QJsonArray segments;
+    for (const auto& segment : metric.segments) {
+        segments.append(QJsonObject{
+            {"startControlPointIndex", static_cast<qint64>(segment.startControlPointIndex)},
+            {"targetControlPointIndex", static_cast<qint64>(segment.targetControlPointIndex)},
+            {"success", segment.success},
+            {"restart", segment.restart},
+            {"reason", QString::fromStdString(segment.reason)},
+            {"inPlaneErrorTraceVoxels", finiteJson(segment.inPlaneErrorTraceVoxels)},
+            {"inPlaneErrorBaseVoxels", finiteJson(segment.inPlaneErrorBaseVoxels)},
+            {"referenceArcDistanceVoxels", finiteJson(segment.referenceArcDistanceVoxels)},
+            {"tracePointCount", static_cast<qint64>(segment.trace.points.size())},
+        });
+    }
+
+    QJsonObject result{
+        {"restartCount", metric.restartCount},
+        {"lookaheadRetryCount", metric.lookaheadRetryCount},
+        {"lookaheadRetryRecoveredCount", metric.lookaheadRetryRecoveredCount},
+        {"segmentCount", metric.segmentCount},
+        {"restartsPerKvx", finiteJson(metric.restartsPerKvx)},
+        {"referenceLengthVoxels", finiteJson(metric.referenceLengthVoxels)},
+        {"stitchedTracePointCount", static_cast<qint64>(metric.stitchedTrace.size())},
+        {"segments", segments},
+    };
+    result["referenceLengthMeters"] = metric.referenceLengthMeters
+        ? finiteJson(*metric.referenceLengthMeters) : QJsonValue(QJsonValue::Null);
+    result["restartsPerMeter"] = metric.restartsPerMeter
+        ? finiteJson(*metric.restartsPerMeter) : QJsonValue(QJsonValue::Null);
+
+    const auto& profile = output.profile;
+    QJsonObject profileJson{
+        {"oneWayCalls", static_cast<qint64>(profile.oneWayCalls)},
+        {"generations", static_cast<qint64>(profile.generations)},
+        {"candidateTasks", static_cast<qint64>(profile.candidateTasks)},
+        {"lookaheadFinalFrontiers", static_cast<qint64>(profile.lookaheadFinalFrontiers)},
+        {"lookaheadTotalParents", static_cast<qint64>(profile.lookaheadTotalParents)},
+        {"lookaheadRequiredParents", static_cast<qint64>(profile.lookaheadRequiredParents)},
+        {"lookaheadEvaluatedParents", static_cast<qint64>(profile.lookaheadEvaluatedParents)},
+        {"predictionBatchSeconds", profile.predictionBatchSeconds},
+        {"predictionDecodeSeconds", profile.predictionDecodeSeconds},
+        {"normalBatchSeconds", profile.normalBatchSeconds},
+        {"normalDecodeSeconds", profile.normalDecodeSeconds},
+        {"candidateScoreSeconds", profile.candidateScoreSeconds},
+        {"frontierSeconds", profile.frontierSeconds},
+        {"pruneSeconds", profile.pruneSeconds},
+    };
+
+    return QJsonObject{
+        {"metric", result},
+        {"synthesizedEndpointAnchors", output.synthesizedEndpointAnchors},
+        {"scales", QJsonObject{
+            {"traceToBaseScale", output.scales.traceToBaseScale},
+            {"predictionToBaseScale", output.scales.predictionToBaseScale},
+            {"predictionSpacingInTraceVoxels", output.scales.predictionSpacingInTraceVoxels},
+        }},
+        {"timing", QJsonObject{
+            {"wallSeconds", output.wallSeconds},
+            {"cpuSeconds", output.cpuSeconds},
+        }},
+        {"profile", profileJson},
+    };
 }
 } // namespace
 
@@ -553,4 +712,316 @@ QJsonObject AgentBridgeServer::handleFiberImport(const QJsonValue& params)
     result["imported"] = imported;
     result["skipped"] = skipped;
     return result;
+}
+
+
+QJsonObject AgentBridgeServer::handleFiberTraceMetric(const QJsonValue& params)
+{
+    const QJsonObject p = params.toObject();
+    const bool hasFiberId = p.contains("fiberId") && !p.value("fiberId").isNull();
+    const QString explicitFiberLocation = p.value("fiberLocation").toString();
+    const bool hasFiberLocation = !explicitFiberLocation.isEmpty();
+    if (hasFiberId == hasFiberLocation) {
+        QJsonObject data;
+        data["params"] = QJsonArray{"fiberId", "fiberLocation"};
+        throw AgentBridgeError{
+            -32602, "exactly one of fiberId or fiberLocation is required", data};
+    }
+
+    requireSourceIdle(QStringLiteral("fiber_metric"));
+    CState* state = _window ? _window->_state : nullptr;
+    const auto pkg = state ? state->vpkg() : nullptr;
+
+    vc::fiber_tracer::FiberTraceMetricRequest request;
+    if (hasFiberId) {
+        LineAnnotationController* ctrl = fiberController();
+        const uint64_t id = jsonToFiberId(p.value("fiberId"), "fiberId");
+        requireKnownFiber(ctrl, id);
+        request.fiberJsonPath = ctrl->fiberFilePath(id);
+        if (request.fiberJsonPath.empty()) {
+            QJsonObject data;
+            data["kind"] = "fiber";
+            data["id"] = QString::number(id);
+            throw AgentBridgeError{
+                -32007, "Fiber must be saved before running the metric", data};
+        }
+    } else {
+        request.fiberLocation = explicitFiberLocation.toStdString();
+    }
+
+    const QString fiberManifestParam = p.value("fiberManifestLocation").toString();
+    const QString normalManifestParam = p.value("normalManifestLocation").toString();
+    if (!fiberManifestParam.isEmpty()) {
+        request.fiberManifestLocation = fiberManifestParam.toStdString();
+    } else if (pkg && !pkg->selectedFiberInferenceDataset().empty()) {
+        request.fiberManifestLocation = resolveProjectLocation(
+            pkg->selectedFiberInferenceDataset(), *pkg);
+    }
+    if (!normalManifestParam.isEmpty()) {
+        request.normalManifestLocation = normalManifestParam.toStdString();
+    } else if (pkg && !pkg->selectedLasagnaDataset().empty()) {
+        request.normalManifestLocation = resolveProjectLocation(
+            pkg->selectedLasagnaDataset(), *pkg);
+    }
+    if (request.fiberManifestLocation.empty() || request.normalManifestLocation.empty()) {
+        QJsonObject data;
+        data["fiberManifestLocationMissing"] = request.fiberManifestLocation.empty();
+        data["normalManifestLocationMissing"] = request.normalManifestLocation.empty();
+        throw AgentBridgeError{
+            -32007,
+            "Prediction and normal manifests are required explicitly or as selected project datasets",
+            data};
+    }
+    const auto rejectCredentialQuery = [](const char* field,
+                                          const std::string& location) {
+        if (vc::lasagna::isRemoteLasagnaLocation(location)
+            && vc::hasCredentialLikeRemoteQuery(location)) {
+            throw AgentBridgeError{
+                -32602,
+                "Credential-bearing remote query parameters are not accepted",
+                QJsonObject{{"field", QString::fromLatin1(field)}}};
+        }
+    };
+    rejectCredentialQuery("fiberLocation", request.fiberLocation);
+    rejectCredentialQuery(
+        "fiberManifestLocation", request.fiberManifestLocation);
+    rejectCredentialQuery(
+        "normalManifestLocation", request.normalManifestLocation);
+
+    const QString cacheParam = p.value("remoteCacheDir").toString();
+    if (!cacheParam.isEmpty()) {
+        request.remoteCacheDir = cacheParam.toStdString();
+    } else if (state && pkg) {
+        request.remoteCacheDir = vc3d::remoteCacheRootForState(state);
+    }
+    const bool usesRemote =
+        vc::lasagna::isRemoteLasagnaLocation(request.fiberManifestLocation) ||
+        vc::lasagna::isRemoteLasagnaLocation(request.normalManifestLocation) ||
+        (!request.fiberLocation.empty() &&
+         vc::lasagna::isRemoteLasagnaLocation(request.fiberLocation));
+    if (usesRemote && request.remoteCacheDir.empty()) {
+        QJsonObject data;
+        data["param"] = "remoteCacheDir";
+        throw AgentBridgeError{
+            -32602, "remoteCacheDir is required for explicit remote mode without a project", data};
+    }
+    const bool hasExplicitManifest =
+        !fiberManifestParam.isEmpty() || !normalManifestParam.isEmpty();
+    request.requireCoordinateIdentity = usesRemote || hasExplicitManifest;
+    request.requireFiberCoordinateIdentity =
+        !request.fiberLocation.empty() &&
+        vc::lasagna::isRemoteLasagnaLocation(request.fiberLocation);
+
+    // Catalog matching is useful even in explicit mode without an active
+    // project. Ambiguity is rejected synchronously, before the metric worker
+    // can materialize any Zarr metadata or chunks. A unique catalog miss may
+    // still be proven by provenance embedded in both manifests.
+    const auto* catalogManifest = _window
+        ? _window->cachedOpenDataManifest() : nullptr;
+    const auto fiberEntries = pkg
+        ? pkg->fiberInferenceDatasetEntries()
+        : std::vector<vc::project::Entry>{};
+    const auto normalEntries = pkg
+        ? pkg->lasagnaDatasetEntries()
+        : std::vector<vc::project::Entry>{};
+    const auto fiberLookup = coordinateForManifestLocation(
+        catalogManifest, fiberEntries, request.fiberManifestLocation,
+        pkg ? pkg->path().parent_path() : std::filesystem::path{});
+    const auto normalLookup = coordinateForManifestLocation(
+        catalogManifest, normalEntries, request.normalManifestLocation,
+        pkg ? pkg->path().parent_path() : std::filesystem::path{});
+    if (fiberLookup.ambiguous || normalLookup.ambiguous) {
+        QJsonObject data;
+        data["fiberManifestAmbiguous"] = fiberLookup.ambiguous;
+        data["normalManifestAmbiguous"] = normalLookup.ambiguous;
+        throw AgentBridgeError{
+            -32005, "Ambiguous Open Data manifest provenance", data};
+    }
+    const bool selectedFiberManifest =
+        fiberManifestParam.isEmpty() && pkg &&
+        !pkg->selectedFiberInferenceDataset().empty();
+    const bool selectedNormalManifest =
+        normalManifestParam.isEmpty() && pkg &&
+        !pkg->selectedLasagnaDataset().empty();
+    const bool selectedFiberNeedsIdentity =
+        selectedFiberManifest && fiberLookup.matchedOpenDataEntry;
+    const bool selectedNormalNeedsIdentity =
+        selectedNormalManifest && normalLookup.matchedOpenDataEntry;
+    if ((selectedFiberNeedsIdentity && !fiberLookup.coordinate) ||
+        (selectedNormalNeedsIdentity && !normalLookup.coordinate)) {
+        QJsonObject data;
+        data["fiberManifestProvenanceMissing"] =
+            selectedFiberNeedsIdentity && !fiberLookup.coordinate;
+        data["normalManifestProvenanceMissing"] =
+            selectedNormalNeedsIdentity && !normalLookup.coordinate;
+        throw AgentBridgeError{
+            -32005,
+            "Selected Open Data manifest has incomplete coordinate provenance",
+            data};
+    }
+    request.requireCoordinateIdentity =
+        request.requireCoordinateIdentity || selectedFiberNeedsIdentity ||
+        selectedNormalNeedsIdentity;
+    const bool hasSelectedSourceView = pkg && state && state->currentVolume();
+    const auto sourceCoordinate = hasSelectedSourceView
+        ? vc3d::opendata::coordinateIdentityForVolume(
+              *pkg, state->currentVolumeId())
+        : std::nullopt;
+    request.predictionCoordinate = fiberLookup.coordinate;
+    request.normalCoordinate = normalLookup.coordinate;
+    request.sourceCoordinate = sourceCoordinate;
+    request.requireSourceCoordinateIdentity = hasSelectedSourceView;
+    try {
+        vc3d::opendata::validateOpenDataLasagnaMetricCoordinateSelection(
+            fiberLookup.coordinate, normalLookup.coordinate, sourceCoordinate,
+            hasSelectedSourceView);
+    } catch (const std::exception& error) {
+        QJsonObject data;
+        data["detail"] = QString::fromUtf8(error.what());
+        throw AgentBridgeError{-32005, "Coordinate identity mismatch", data};
+    }
+
+    request.errorThresholdBaseVoxels =
+        p.value("errorThresholdBaseVoxels").toDouble(20.0);
+    request.inferenceScaledownPower =
+        p.value("inferenceScaledownPower").toInt(2);
+    if (request.inferenceScaledownPower > 30) {
+        QJsonObject data;
+        data["param"] = "inferenceScaledownPower";
+        throw AgentBridgeError{-32602, "inferenceScaledownPower must be in [0, 30]", data};
+    }
+    const double cacheGib = p.value("cacheGib").toDouble(8.0);
+    request.cacheBytes = static_cast<std::size_t>(
+        cacheGib * 1024.0 * 1024.0 * 1024.0);
+    if (p.contains("voxelSizeUm"))
+        request.voxelSizeUm = p.value("voxelSizeUm").toDouble();
+
+    const QJsonObject trace = p.value("trace").toObject();
+    request.trace.stepVoxels = trace.value("stepVoxels").toDouble(4.0);
+    request.trace.coneAngleDegrees = trace.value("coneAngleDegrees").toDouble(25.0);
+    request.trace.coneAngleStepDegrees = trace.value("coneAngleStepDegrees").toDouble(5.0);
+    request.trace.coneGridSize = trace.value("coneGridSize").toInt(25);
+    request.trace.beamWidth = trace.value("beamWidth").toInt(8);
+    request.trace.beamPruneDistanceVoxels =
+        trace.value("beamPruneDistanceVoxels").toDouble(1.0);
+    request.trace.beamLookaheadSteps = trace.value("beamLookaheadSteps").toInt(2);
+    request.trace.lazyLookahead = trace.value("lazyLookahead").toBool(true);
+    request.trace.lookaheadParentCap = static_cast<std::size_t>(
+        trace.value("lookaheadParentCap").toInt(32));
+    request.trace.lookaheadRetryParentCap = static_cast<std::size_t>(
+        trace.value("lookaheadRetryParentCap").toInt(0));
+    request.trace.parallelThreads = trace.value("parallelThreads").toInt(0);
+    request.trace.smoothnessWeight = trace.value("smoothnessWeight").toDouble(2.0);
+    request.trace.smoothnessNormalWeight =
+        trace.value("smoothnessNormalWeight").toDouble(0.1);
+    request.trace.smoothnessTangentWeight =
+        trace.value("smoothnessTangentWeight").toDouble(10.0);
+    request.trace.smoothnessFreeAngleDegrees =
+        trace.value("smoothnessFreeAngleDegrees").toDouble(0.0);
+    request.trace.cumulativeSmoothnessSteps =
+        trace.value("cumulativeSmoothnessSteps").toInt(4);
+    request.trace.cumulativeSmoothnessTangentWeight =
+        trace.value("cumulativeSmoothnessTangentWeight").toDouble(2.0);
+    request.trace.maxStepFactor = trace.value("maxStepFactor").toDouble(3.0);
+
+    struct WorkerResult {
+        std::optional<vc::fiber_tracer::FiberTraceMetricResult> output;
+        QString error;
+        bool cancelled = false;
+    };
+
+    _fiberMetricCancel = std::make_shared<std::atomic_bool>(false);
+    const auto cancelToken = _fiberMetricCancel;
+    const QString jobId = beginJob(
+        QStringLiteral("fiber_metric"),
+        QStringLiteral("fiber.trace_metric"),
+        QStringLiteral("Native Fiber3D trace metric"),
+        /*broadcastStart=*/true);
+    auto* watcher = new QFutureWatcher<WorkerResult>(this);
+    QPointer<AgentBridgeServer> self(this);
+    connect(watcher, &QFutureWatcher<WorkerResult>::finished, this,
+            [this, watcher, jobId]() {
+                WorkerResult result = watcher->result();
+                watcher->deleteLater();
+                _fiberMetricCancel.reset();
+                auto it = _activeJobs.find(QStringLiteral("fiber_metric"));
+                if (it == _activeJobs.end() || it->id != jobId)
+                    return;
+                if (result.output) {
+                    it->resultJson = fiberMetricResultJson(*result.output);
+                    if (_window && _window->statusBar()) {
+                        const auto& metric = result.output->metric;
+                        _window->statusBar()->showMessage(
+                            QStringLiteral(
+                                "Fiber metric %1: %2 segment(s), %3 restart(s), "
+                                "%4 restarts/kvx")
+                                .arg(jobId)
+                                .arg(metric.segmentCount)
+                                .arg(metric.restartCount)
+                                .arg(metric.restartsPerKvx, 0, 'g', 8),
+                            60000);
+                    }
+                    finishJob(
+                        QStringLiteral("fiber_metric"), true,
+                        QStringLiteral("Fiber trace metric completed"), {});
+                } else {
+                    finishJob(
+                        QStringLiteral("fiber_metric"), false,
+                        result.error.isEmpty()
+                            ? QStringLiteral("Fiber trace metric failed")
+                            : result.error,
+                        {});
+                }
+            });
+    watcher->setFuture(QtConcurrent::run(
+        [request = std::move(request), cancelToken, self, jobId]() mutable {
+            WorkerResult result;
+            try {
+                auto progress = [self, jobId](
+                    const vc::fiber_tracer::FiberTraceWholeFiberProgress& event) {
+                    if (!self)
+                        return;
+                    const QJsonObject details{
+                        {"completedSegments", event.completedSegments},
+                        {"segmentCount", event.segmentCount},
+                        {"currentSegment", event.currentSegment},
+                        {"restartCount", event.restartCount},
+                        {"restartsPerKvx", finiteJson(event.restartsPerKvx)},
+                        {"status", QString::fromStdString(event.status)},
+                    };
+                    QMetaObject::invokeMethod(
+                        self,
+                        [self, jobId, details]() {
+                            if (!self)
+                                return;
+                            auto it = self->_activeJobs.find(
+                                QStringLiteral("fiber_metric"));
+                            if (it == self->_activeJobs.end() || it->id != jobId)
+                                return;
+                            self->broadcastJobProgress(
+                                it.value(), QStringLiteral("output"),
+                                QStringLiteral("Tracing segment %1/%2")
+                                    .arg(details.value("completedSegments").toInt())
+                                    .arg(details.value("segmentCount").toInt()),
+                                std::nullopt, details);
+                        },
+                        Qt::QueuedConnection);
+                };
+                result.output = vc::fiber_tracer::runFiberTraceMetric(
+                    request, progress, {},
+                    [cancelToken]() { return cancelToken->load(); });
+            } catch (const std::exception& error) {
+                result.cancelled = cancelToken->load();
+                result.error = result.cancelled
+                    ? QStringLiteral("Fiber trace metric cancelled")
+                    : QString::fromUtf8(error.what());
+            }
+            return result;
+        }));
+
+    return QJsonObject{
+        {"jobId", jobId},
+        {"kind", "fiber.trace_metric"},
+        {"source", "fiber_metric"},
+    };
 }

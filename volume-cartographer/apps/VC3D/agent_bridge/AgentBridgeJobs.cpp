@@ -388,7 +388,8 @@ AgentBridgeServer::jobById(const QString& jobId) const
 
 void AgentBridgeServer::broadcastJobProgress(JobRecord& job, const QString& phase,
                                              const QString& messageOverride,
-                                             std::optional<bool> success)
+                                             std::optional<bool> success,
+                                             const QJsonObject& details)
 {
     QJsonObject params;
     params["jobId"] = job.id;
@@ -407,6 +408,8 @@ void AgentBridgeServer::broadcastJobProgress(JobRecord& job, const QString& phas
         params["result"] = job.resultJson.isEmpty() ? QJsonValue(QJsonValue::Null)
                                                      : QJsonValue(job.resultJson);
     }
+    for (auto it = details.constBegin(); it != details.constEnd(); ++it)
+        params[it.key()] = it.value();
     job.progressHistory.push_back(params);
     while (job.progressHistory.size() > 64)
         job.progressHistory.pop_front();
@@ -833,6 +836,13 @@ QJsonObject AgentBridgeServer::handleJobCancel(const QJsonValue& params)
             throw AgentBridgeError{-32005, "Tool process not running", data};
         }
         _window->_cmdRunner->cancel();
+    } else if (outSource == QLatin1String("fiber_metric")) {
+        if (!_fiberMetricCancel) {
+            QJsonObject data;
+            data["detail"] = "fiber metric cancellation token is unavailable";
+            throw AgentBridgeError{-32010, "Fiber metric cannot be cancelled", data};
+        }
+        _fiberMetricCancel->store(true);
     } else {
         // growth (QtConcurrent future, no cancel), flatten (self-owned job with no
         // reachable cancel handle), catalog, volume, autosave: no safe cancel
