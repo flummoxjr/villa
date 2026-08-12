@@ -1,0 +1,45 @@
+name: VC3D Open Data live smoke
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: vc3d-open-data-live
+  cancel-in-progress: false
+
+jobs:
+  bounded-open-data-read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/scrollprize/vc3d-deps/linux:sha-0c371b1d472c5281b703d65517e980d945da693f
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure the focused live-smoke target
+        working-directory: volume-cartographer
+        run: |
+          cmake -S . -B build/open-data-live -G Ninja \
+            -DCMAKE_BUILD_TYPE=QuickBuild \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_Fortran_COMPILER=flang \
+            -DVC_QUICKBUILD_OPT_LEVEL=0 \
+            -DVC_TESTING=ON -DVC_BUILD_APPS=OFF \
+            -DVC_BUILD_UI_TRACER=ON -DVC_BUILD_FLATBOI=OFF
+          cmake --build build/open-data-live --target test_open_data_manifest --parallel 4
+      - name: Fetch catalog and one bounded anonymous chunk twice
+        working-directory: volume-cartographer
+        env:
+          VC3D_OPEN_DATA_LIVE: '1'
+        # vc_test.hpp intentionally has a minimal argument-free runner, so the
+        # focused executable runs all of its fast local cases plus the one
+        # environment-gated live case.
+        run: build/open-data-live/bin/test_open_data_manifest

@@ -8,6 +8,36 @@ on:
       - '.github/workflows/test-vesuvius.yml'
 
 jobs:
+  test-lasagna-manager:
+    name: Lasagna Manager and remote-transfer tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Create isolated test environment
+        run: |
+          uv venv "$RUNNER_TEMP/lasagna-manager-ci" --python 3.14
+          uv pip install \
+            --python "$RUNNER_TEMP/lasagna-manager-ci/bin/python" \
+            boto3 psutil pytest
+
+      - name: Test manager and resumable downloader
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          "$RUNNER_TEMP/lasagna-manager-ci/bin/python" -m pytest \
+            lasagna/tests/test_manager.py \
+            lasagna/tests/test_manager_open_data.py \
+            lasagna/tests/test_download_omezarr.py \
+            lasagna/tests/test_vc3d_lasagna_transport_boundary.py
+
   test-vesuvius-python:
     runs-on: ${{ matrix.os }}
     strategy:
