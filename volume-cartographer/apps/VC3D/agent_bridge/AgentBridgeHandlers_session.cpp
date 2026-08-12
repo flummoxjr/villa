@@ -652,6 +652,79 @@ QJsonObject AgentBridgeServer::handleScreenshotCapture(const QJsonValue& params)
         throw AgentBridgeError{-32009, "Capture target not visible", data};
     }
 
+    if (p.value("waitForRender").toBool(true)) {
+        std::vector<QPointer<CChunkedVolumeViewer>> viewers;
+        if (target.isEmpty() || target == QLatin1String("window")) {
+            for (auto* manager : ViewerManager::allManagers()) {
+                if (!manager)
+                    continue;
+                for (auto* base : manager->baseViewers()) {
+                    auto* chunked = dynamic_cast<CChunkedVolumeViewer*>(base);
+                    auto* chunkedWidget = dynamic_cast<QWidget*>(base);
+                    if (chunked && chunkedWidget && chunkedWidget->isVisible())
+                        viewers.emplace_back(chunked);
+                }
+            }
+        } else if (auto* chunked = dynamic_cast<CChunkedVolumeViewer*>(
+                       resolveViewer(QJsonValue(target)))) {
+            viewers.emplace_back(chunked);
+        }
+        for (const auto& viewer : viewers) {
+            if (viewer)
+                viewer->renderVisible(true, "screenshot waitForRender");
+        }
+        const int timeoutMs = p.value("renderTimeoutMs").toInt(30000);
+        const int token = beginDeferred(
+            timeoutMs + 1000, QStringLiteral("render-ready screenshot"));
+        auto* timer = new QTimer(this);
+        timer->setInterval(50);
+        const auto deadline = QDateTime::currentMSecsSinceEpoch() + timeoutMs;
+        auto stableTicks = std::make_shared<int>(0);
+        connect(timer, &QTimer::timeout, this,
+                [this, timer, viewers, p, deadline, stableTicks, token]() mutable {
+            bool ready = true;
+            std::size_t inFlight = 0;
+            for (const auto& viewer : viewers) {
+                if (!viewer) {
+                    ready = false;
+                    continue;
+                }
+                inFlight += viewer->chunkFetchesInFlight();
+                ready = ready && viewer->hasDisplayedFrame() &&
+                    viewer->isRenderQuiescent() &&
+                    viewer->chunkFetchesInFlight() == 0;
+            }
+            *stableTicks = ready ? *stableTicks + 1 : 0;
+            if (*stableTicks >= 2) {
+                timer->stop();
+                timer->deleteLater();
+                QJsonObject immediate = p;
+                immediate["waitForRender"] = false;
+                try {
+                    auto result = handleScreenshotCapture(immediate);
+                    result["renderReady"] = true;
+                    completeDeferredResult(token, result);
+                } catch (const AgentBridgeError& error) {
+                    completeDeferredError(
+                        token, error.code, error.message, error.data);
+                }
+                return;
+            }
+            if (QDateTime::currentMSecsSinceEpoch() >= deadline) {
+                timer->stop();
+                timer->deleteLater();
+                completeDeferredError(
+                    token, -32009, "Timed out waiting for a render-ready screenshot",
+                    QJsonObject{
+                        {"viewerCount", static_cast<qint64>(viewers.size())},
+                        {"remoteFetchesInFlight", static_cast<qint64>(inFlight)},
+                    });
+            }
+        });
+        timer->start();
+        throw AgentBridgeDeferred{};
+    }
+
     QPixmap pixmap = widget->grab();
 
     static constexpr int kMinCaptureDim = 8;
@@ -681,6 +754,7 @@ QJsonObject AgentBridgeServer::handleScreenshotCapture(const QJsonValue& params)
     result["width"] = image.width();
     result["height"] = image.height();
     result["format"] = "png";
+    result["renderReady"] = false;
 
     const QString filePath = p.value("filePath").toString();
     if (!filePath.isEmpty()) {

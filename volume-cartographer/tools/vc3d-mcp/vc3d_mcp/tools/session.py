@@ -30,6 +30,8 @@ async def vc3d_screenshot(
     target: str = "window",
     file_path: Optional[str] = None,
     max_dim: Optional[int] = None,
+    wait_for_render: bool = True,
+    render_timeout_ms: int = 30000,
 ) -> Any:
     """Capture a PNG of the whole VC3D window or one viewer pane.
 
@@ -46,6 +48,9 @@ async def vc3d_screenshot(
     file_path: absolute path; when set, the PNG is written to disk and the
     result dict is returned. Omit to get the PNG back as an inline image.
     max_dim: optional downscale, longest side in pixels, aspect preserved.
+    wait_for_render: wait for a displayed, quiescent frame and completed remote
+      base/overlay fetches. Enabled by default for reliable remote screenshots.
+    render_timeout_ms: bounded render wait in milliseconds.
     Inline captures default to 2048 pixels so their base64 response stays
     within the bridge transport budget. File captures default to full size.
 
@@ -62,7 +67,9 @@ async def vc3d_screenshot(
     result = await _call(
         "screenshot.capture",
         _strip_none(
-            {"target": target, "filePath": file_path, "maxDim": effective_max_dim}
+            {"target": target, "filePath": file_path, "maxDim": effective_max_dim,
+             "waitForRender": wait_for_render,
+             "renderTimeoutMs": render_timeout_ms}
         ),
     )
     if file_path is not None:

@@ -16,6 +16,15 @@ AgentBridgeMcp mcp(
     };
 }
 
+AgentBridgeParam boundedOptionalInteger(
+    const QString& name, int defaultValue, int minimum, int maximum)
+{
+    auto param = Params::optionalInteger(name, defaultValue);
+    param.minimum = minimum;
+    param.maximum = maximum;
+    return param;
+}
+
 AgentBridgeParam catalogResources()
 {
     return Params::optionalObject(
@@ -170,6 +179,9 @@ void AgentBridgeServer::registerSessionHandlers()
                 Params::optionalString(QStringLiteral("target"), QStringLiteral("window")),
                 Params::optionalString(QStringLiteral("filePath")),
                 Params::optionalInteger(QStringLiteral("maxDim")),
+                Params::optionalBoolean(QStringLiteral("waitForRender"), true),
+                boundedOptionalInteger(
+                    QStringLiteral("renderTimeoutMs"), 30000, 1, 120000),
             },
             .errors = {-32602, -32002, -32009, -32005},
             .mcp = mcp(QStringLiteral("vc3d_screenshot"), true),

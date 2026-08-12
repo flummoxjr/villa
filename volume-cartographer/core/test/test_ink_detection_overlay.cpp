@@ -29,6 +29,23 @@ fs::path tempRoot(const std::string& tag)
     return path;
 }
 
+class AutosaveRootGuard {
+public:
+    explicit AutosaveRootGuard(const fs::path& root)
+        : previous_(VolumePkg::autosaveRoot())
+    {
+        VolumePkg::setAutosaveRoot(root);
+    }
+
+    ~AutosaveRootGuard() { VolumePkg::setAutosaveRoot(previous_); }
+
+    AutosaveRootGuard(const AutosaveRootGuard&) = delete;
+    AutosaveRootGuard& operator=(const AutosaveRootGuard&) = delete;
+
+private:
+    fs::path previous_;
+};
+
 void writeFile(const fs::path& path, const std::string& body)
 {
     fs::create_directories(path.parent_path());
@@ -114,6 +131,7 @@ TEST_CASE("ink detection options survive transformed segmentation previews with 
     const std::string segmentLongId = "PHercParis4-" + segmentId;
 
     const fs::path root = tempRoot("preview_id");
+    const AutosaveRootGuard autosaveGuard(root / "autosave");
     const fs::path segmentDir = root / "segment";
     writeFile(segmentDir / "ink-detections" / "prediction.jpg", "not-empty");
     writeFile(segmentDir / "ink-detections.json",
@@ -159,6 +177,7 @@ TEST_CASE("ink detection overlay flips the displayed image")
     const std::string segmentLongId = "PHercParis4-" + segmentId;
 
     const fs::path root = tempRoot("flip");
+    const AutosaveRootGuard autosaveGuard(root / "autosave");
     const fs::path segmentDir = root / "segment";
     writeGrayImage(segmentDir / "ink-detections" / "prediction.png");
     writeFile(segmentDir / "ink-detections.json",

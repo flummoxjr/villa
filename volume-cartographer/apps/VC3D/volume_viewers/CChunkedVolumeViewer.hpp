@@ -112,6 +112,7 @@ public:
     // remote chunk fetches still outstanding. Used by replay to settle each frame.
     bool isRenderQuiescent() const;
     std::size_t chunkFetchesInFlight() const;
+    bool hasDisplayedFrame() const { return !_framebuffer.isNull(); }
     int datasetScaleIndex() const override { return _dsScaleIdx; }
     float datasetScaleFactor() const override { return _dsScale; }
     Surface* currentSurface() const override;

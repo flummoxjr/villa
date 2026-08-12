@@ -473,6 +473,32 @@ def check_canvas_normalization(client: BridgeClient, results: Results) -> None:
         )
 
 
+def check_screenshot_render_default(
+    client: BridgeClient, results: Results,
+) -> None:
+    """Omitting waitForRender must exercise the descriptor's true default."""
+    try:
+        captured, _ = client.call(
+            "screenshot.capture",
+            {"target": "window", "renderTimeoutMs": 10000, "maxDim": 512},
+            timeout=15.0,
+        )
+        image = captured.get("base64")
+        results.record(
+            "screenshot_wait_for_render_default",
+            captured.get("renderReady") is True
+            and isinstance(image, str) and len(image) > 32,
+            f"renderReady={captured.get('renderReady')} "
+            f"width={captured.get('width')} height={captured.get('height')}",
+        )
+    except Exception as error:  # noqa: BLE001
+        results.record(
+            "screenshot_wait_for_render_default",
+            False,
+            f"{type(error).__name__}: {error}",
+        )
+
+
 def check_project_create(
     client: BridgeClient,
     results: Results,
@@ -1524,6 +1550,7 @@ def main() -> int:
             check_viewer_normalization(client, results)
             require_running(proc, results, "viewer normalization")
             check_canvas_normalization(client, results)
+            check_screenshot_render_default(client, results)
 
             check_volume_attach(client, results, tmp_path, volpkg)
             check_segments_attach(client, results, tmp_path, volpkg)

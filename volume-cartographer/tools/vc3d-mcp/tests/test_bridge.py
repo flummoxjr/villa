@@ -173,6 +173,13 @@ class ToolLayerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.fake_server.received_requests[-1]["params"]["maxDim"], 2048
         )
+        self.assertTrue(
+            self.fake_server.received_requests[-1]["params"]["waitForRender"]
+        )
+        self.assertEqual(
+            self.fake_server.received_requests[-1]["params"]["renderTimeoutMs"],
+            30000,
+        )
 
     async def test_vc3d_screenshot_to_file_returns_dict(self) -> None:
         # file_path given -> the PNG is written to disk; the tool returns the
@@ -185,9 +192,21 @@ class ToolLayerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("maxDim", self.fake_server.received_requests[-1]["params"])
 
     async def test_vc3d_screenshot_honors_explicit_max_dim(self) -> None:
-        await vc3d_screenshot(target="window", max_dim=1024)
+        await vc3d_screenshot(
+            target="window",
+            max_dim=1024,
+            wait_for_render=False,
+            render_timeout_ms=1234,
+        )
         self.assertEqual(
             self.fake_server.received_requests[-1]["params"]["maxDim"], 1024
+        )
+        self.assertFalse(
+            self.fake_server.received_requests[-1]["params"]["waitForRender"]
+        )
+        self.assertEqual(
+            self.fake_server.received_requests[-1]["params"]["renderTimeoutMs"],
+            1234,
         )
 
     async def test_vc3d_screenshot_missing_base64_falls_back_to_dict(self) -> None:

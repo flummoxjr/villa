@@ -920,7 +920,11 @@ bool CChunkedVolumeViewer::isRenderQuiescent() const
 
 std::size_t CChunkedVolumeViewer::chunkFetchesInFlight() const
 {
-    return _chunkArray ? _chunkArray->stats().remoteFetchesInFlight : 0;
+    const std::size_t base = _chunkArray
+        ? _chunkArray->stats().remoteFetchesInFlight : 0;
+    const std::size_t overlay = _overlayChunkArray
+        ? _overlayChunkArray->stats().remoteFetchesInFlight : 0;
+    return base + overlay;
 }
 
 std::size_t CChunkedVolumeViewer::estimatedFrameChunkFootprintBytes() const
