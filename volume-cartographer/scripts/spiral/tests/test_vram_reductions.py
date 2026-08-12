@@ -383,6 +383,7 @@ class CpuTrackStorageTests(unittest.TestCase):
             anchor_scroll_zyxs=None,
             exclusion_radius=0.0,
             device='cpu',
+            sampling_config={'track_crossing_mode': 'count'},
         )
 
         self.assertIn('flat_zyx_cpu', prepared)
@@ -426,6 +427,7 @@ class CpuTrackStorageTests(unittest.TestCase):
             anchor_scroll_zyxs=None,
             exclusion_radius=0.0,
             device='cpu',
+            sampling_config={'track_crossing_mode': 'count'},
         )
         np.testing.assert_array_equal(
             prepared['flat_zyx_cpu'].numpy(),
@@ -440,10 +442,13 @@ class CpuTrackStorageTests(unittest.TestCase):
             self._line_track(7, y=20),
             self._line_track(9, y=30),
         ]
-        legacy = prepare_main_phase_tracks(tracks, None, 0.0, 'cpu')
+        legacy = prepare_main_phase_tracks(
+            tracks, None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
         configured = prepare_main_phase_tracks(
             tracks, None, 0.0, 'cpu',
             sampling_config={
+                'track_crossing_mode': 'count',
                 'track_length_bin_weights': None,
                 'track_max_tortuosity': None,
                 'track_max_track_crossing_per_step': 0,
@@ -465,7 +470,8 @@ class CpuTrackStorageTests(unittest.TestCase):
         long_a = self._line_track(8, y=20)
         long_b = self._line_track(10, y=30)
         prepared = prepare_main_phase_tracks(
-            [short, long_a, long_b], None, 0.0, 'cpu')
+            [short, long_a, long_b], None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
         prepared['sampling_probabilities'] = torch.tensor([1., 0., 0.])
 
         torch.manual_seed(7)
@@ -480,7 +486,9 @@ class CpuTrackStorageTests(unittest.TestCase):
 
     def test_complete_track_sample_stays_between_20_and_60_voxel_spacing(self):
         track = self._line_track(125, y=10)
-        prepared = prepare_main_phase_tracks([track], None, 0.0, 'cpu')
+        prepared = prepare_main_phase_tracks(
+            [track], None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
 
         sample = _sample_prepared_track_points(
             prepared, 1, 24,
@@ -496,7 +504,9 @@ class CpuTrackStorageTests(unittest.TestCase):
 
     def test_resampled_cache_key_tracks_both_spacing_bounds(self):
         track = self._line_track(125, y=10)
-        prepared = prepare_main_phase_tracks([track], None, 0.0, 'cpu')
+        prepared = prepare_main_phase_tracks(
+            [track], None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
 
         _sample_prepared_track_points(
             prepared, 1, 4,
@@ -513,6 +523,7 @@ class CpuTrackStorageTests(unittest.TestCase):
         prepared = prepare_main_phase_tracks(
             tracks, None, 0.0, 'cpu',
             sampling_config={
+                'track_crossing_mode': 'count',
                 'track_length_bin_weights': [0.15, 0.25, 0.60],
                 'track_max_tortuosity': None,
                 'track_max_track_crossing_per_step': 0,
@@ -529,7 +540,9 @@ class CpuTrackStorageTests(unittest.TestCase):
 
     def test_length_bin_weights_can_change_on_prepared_tracks(self):
         tracks = [self._line_track(length, y=length * 2) for length in range(1, 10)]
-        prepared = prepare_main_phase_tracks(tracks, None, 0.0, 'cpu')
+        prepared = prepare_main_phase_tracks(
+            tracks, None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
 
         configure_prepared_track_sampling(prepared, {
             'track_length_bin_weights': [0.6, 0.3, 0.1],
@@ -557,11 +570,17 @@ class CpuTrackStorageTests(unittest.TestCase):
 
         unfiltered = prepare_main_phase_tracks(
             [straight, tortuous], None, 0.0, 'cpu',
-            sampling_config={'track_max_tortuosity': None},
+            sampling_config={
+                'track_crossing_mode': 'count',
+                'track_max_tortuosity': None,
+            },
         )
         filtered = prepare_main_phase_tracks(
             [straight, tortuous], None, 0.0, 'cpu',
-            sampling_config={'track_max_tortuosity': 2.0},
+            sampling_config={
+                'track_crossing_mode': 'count',
+                'track_max_tortuosity': 2.0,
+            },
         )
 
         self.assertEqual(unfiltered['lengths'].numel(), 2)
@@ -588,6 +607,7 @@ class CpuTrackStorageTests(unittest.TestCase):
         prepared = prepare_main_phase_tracks(
             tracks, None, 0.0, 'cpu',
             sampling_config={
+                'track_crossing_mode': 'count',
                 'track_length_bin_weights': None,
                 'track_max_tortuosity': None,
                 'track_crossing_precompute_max': 2,
@@ -664,6 +684,7 @@ class CpuTrackStorageTests(unittest.TestCase):
         prepared = prepare_main_phase_tracks(
             [horizontal, vertical, same_family], None, 0.0, 'cpu',
             sampling_config={
+                'track_crossing_mode': 'count',
                 'track_crossing_precompute_max': 1,
                 'track_max_track_crossing_per_step': 1,
             },
@@ -759,7 +780,9 @@ class CpuTrackStorageTests(unittest.TestCase):
             np.array([[1, 5, 8], [2, 6, 9], [3, 7, 10], [4, 8, 11]], dtype=np.float32),
             np.array([[5, 9, 12], [6, 10, 13], [7, 11, 14], [8, 12, 15]], dtype=np.float32),
         ]
-        prepared = prepare_main_phase_tracks(tracks, None, 0.0, 'cpu')
+        prepared = prepare_main_phase_tracks(
+            tracks, None, 0.0, 'cpu',
+            sampling_config={'track_crossing_mode': 'count'})
         config = {
             'sample_count_tracks_per_step': 2,
             'sample_count_track_points_per_step': 4,

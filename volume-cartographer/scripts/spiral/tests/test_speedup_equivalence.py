@@ -563,9 +563,13 @@ class BilinearAtlasLookupClampTest(unittest.TestCase):
         # clamped to the (2, 2)-(3, 3) quad at di=1: row 3 interpolated at j=2.5
         expected = (a[3, 2] + a[3, 3]) / 2
         torch.testing.assert_close(out[0], expected)
-        # without the clamp the same sample reads into patch 1's first row
-        leaked = bilinear_atlas_lookup(zyxs_flat, offsets, widths, idx, ij)
-        self.assertGreater(float(leaked.max()), 999.)
+        # Without the clamp, a value just beyond the edge reads into patch 1.
+        # The exact integer edge above has a zero interpolation weight for the
+        # out-of-patch row, so it cannot demonstrate the legacy leak itself.
+        leaked_ij = torch.tensor([[3.25, 2.5]], dtype=torch.float32)
+        leaked = bilinear_atlas_lookup(
+            zyxs_flat, offsets, widths, idx, leaked_ij)
+        self.assertGreater(float(leaked.max()), float(a.max()))
 
     def test_last_patch_edge_does_not_index_oob(self):
         from geom_utils import bilinear_atlas_lookup
