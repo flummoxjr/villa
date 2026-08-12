@@ -4574,13 +4574,22 @@ FiberInput loadFiberJson(const std::filesystem::path& path)
     fiber.path = path;
     fiber.linePointsXyzBase = parsed.linePoints;
     fiber.controlPointsXyzBase = parsed.controlPoints;
+    fiber.coordinateIdentity = parsed.coordinateIdentity;
+    if (fiber.coordinateIdentity) {
+        const double factor = static_cast<double>(
+            fiber.coordinateIdentity->sourceCoordinateScaleFactor);
+        for (auto& point : fiber.linePointsXyzBase)
+            point *= factor;
+        for (auto& point : fiber.controlPointsXyzBase)
+            point *= factor;
+    }
     if (fiber.linePointsXyzBase.size() < 2) {
         throw std::runtime_error(
             "fiber JSON needs at least two line_points: " + path.string());
     }
-    if (fiber.controlPointsXyzBase.size() < 2) {
+    if (fiber.controlPointsXyzBase.empty()) {
         throw std::runtime_error(
-            "fiber JSON needs at least two control_points: " + path.string());
+            "fiber JSON needs at least one control_point: " + path.string());
     }
     fiber.controlPointLineIndices.reserve(fiber.controlPointsXyzBase.size());
     for (size_t index = 0; index < fiber.controlPointsXyzBase.size(); ++index) {
@@ -4596,6 +4605,38 @@ FiberInput loadFiberJson(const std::filesystem::path& path)
         }
     }
     return fiber;
+}
+
+bool prepareFiberForWholeFiberMetric(FiberInput& fiber)
+{
+    if (fiber.controlPointsXyzBase.size() != 1)
+        return false;
+    if (fiber.linePointsXyzBase.size() < 2 ||
+        fiber.controlPointLineIndices.size() != 1) {
+        throw std::invalid_argument(
+            "one-control-point fiber needs a non-degenerate traced polyline");
+    }
+    const size_t original = fiber.controlPointLineIndices.front();
+    if (original >= fiber.linePointsXyzBase.size())
+        throw std::invalid_argument("fiber control-point line index is out of range");
+
+    std::vector<cv::Vec3d> controls;
+    std::vector<size_t> indices;
+    if (original != 0) {
+        controls.push_back(fiber.linePointsXyzBase.front());
+        indices.push_back(0);
+    }
+    controls.push_back(fiber.controlPointsXyzBase.front());
+    indices.push_back(original);
+    if (original + 1 != fiber.linePointsXyzBase.size()) {
+        controls.push_back(fiber.linePointsXyzBase.back());
+        indices.push_back(fiber.linePointsXyzBase.size() - 1);
+    }
+    if (controls.size() < 2)
+        throw std::invalid_argument("one-control-point fiber has no usable endpoint span");
+    fiber.controlPointsXyzBase = std::move(controls);
+    fiber.controlPointLineIndices = std::move(indices);
+    return true;
 }
 
 cv::Vec3d referenceTangentToward(

@@ -813,9 +813,22 @@ vc_add_test(NAME test_lasagna_manifest LIBS doctest::doctest vc_lasagna)
 vc_add_test(NAME test_lasagna_project_volumes LIBS doctest::doctest vc_lasagna)
 vc_add_test(NAME test_remote_file_cache)
 
+if(TARGET vc_fiber_trace_metric)
+    add_test(
+        NAME test_fiber_trace_metric_catalog_cli
+        COMMAND ${CMAKE_COMMAND}
+            -DCLI=$<TARGET_FILE:vc_fiber_trace_metric>
+            -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/test_fiber_trace_metric_catalog_cli
+            -P ${PROJECT_SOURCE_DIR}/apps/test/test_fiber_trace_metric_catalog.cmake)
+    vc_register_test_target(vc_fiber_trace_metric)
+    vc_register_ctest(
+        test_fiber_trace_metric_catalog_cli vc_fiber_trace_metric)
+endif()
+
 vc_add_test(NAME test_open_data_manifest
     SOURCES test_open_data_manifest.cpp
             ${PROJECT_SOURCE_DIR}/apps/VC3D/OpenDataManifest.cpp
+            ${PROJECT_SOURCE_DIR}/apps/VC3D/OpenDataLasagnaCatalog.cpp
             ${PROJECT_SOURCE_DIR}/apps/VC3D/OpenDataLasagna.cpp
             ${PROJECT_SOURCE_DIR}/apps/VC3D/OpenDataLasagna.hpp
             ${PROJECT_SOURCE_DIR}/apps/VC3D/OpenDataManifest.hpp

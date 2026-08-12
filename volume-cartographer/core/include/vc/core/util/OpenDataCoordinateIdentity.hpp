@@ -105,46 +105,24 @@ inline bool openDataManifestTransformIsCompatible(
     return std::abs(sourceToBase - std::ldexp(1.0, rounded)) <= 1.0e-9;
 }
 
-inline std::optional<OpenDataCoordinateIdentity>
-openDataCoordinateFromPublishedArtifact(const std::string& location,
-                                        double sourceToBase)
+// Lasagna's source_to_base is relative to the source view represented by its
+// manifest. Compose that local transform with the catalog/tagged Open Data
+// level exactly once to obtain canonical L0 coordinates. Untagged legacy
+// manifests continue to use their source_to_base value unchanged.
+inline double openDataSourceToCanonicalBase(
+    double sourceToBase,
+    const std::optional<OpenDataCoordinateIdentity>& coordinate)
 {
-    if (!vc::isPublicOpenDataLocation(location) ||
-        !(sourceToBase > 0.0) || !std::isfinite(sourceToBase)) {
-        return std::nullopt;
-    }
-    const double rawLevel = std::log2(sourceToBase);
-    const int level = static_cast<int>(std::llround(rawLevel));
-    if (level < 0 || level > 30 ||
-        std::abs(sourceToBase - std::ldexp(1.0, level)) > 1.0e-9) {
-        return std::nullopt;
-    }
-    const std::string canonical = vc::canonicalRemoteObjectLocation(location);
-    const auto scheme = canonical.find("://");
-    const auto keyStart = canonical.find('/', scheme == std::string::npos ? 0 : scheme + 3);
-    if (keyStart == std::string::npos)
-        return std::nullopt;
-    const std::string key = canonical.substr(keyStart + 1);
-    const auto sampleEnd = key.find('/');
-    constexpr std::string_view marker = "/representations/predictions/";
-    const auto representation = key.find(marker);
-    if (sampleEnd == std::string::npos || representation == std::string::npos)
-        return std::nullopt;
-    const std::string sample = key.substr(0, sampleEnd);
-    const auto familyEnd = key.find('/', representation + marker.size());
-    if (familyEnd == std::string::npos)
-        return std::nullopt;
-    const auto artifactEnd = key.find('/', familyEnd + 1);
-    const std::string artifactDir = key.substr(
-        familyEnd + 1, artifactEnd - (familyEnd + 1));
-    const auto dash = artifactDir.find('-');
-    const std::string volume = artifactDir.substr(0, dash);
-    if (sample.empty() || volume.empty())
-        return std::nullopt;
-    return validateOpenDataCoordinateIdentity({
-        sample + "/" + volume + "@L" + std::to_string(level),
-        {}, level, std::uint64_t{1} << level, 0.0, sample, volume,
-    });
+    if (!(sourceToBase > 0.0) || !std::isfinite(sourceToBase))
+        throw std::invalid_argument("manifest source-to-base scale is invalid");
+    if (!coordinate)
+        return sourceToBase;
+    const auto valid = validateOpenDataCoordinateIdentity(*coordinate);
+    const double composed = sourceToBase * static_cast<double>(
+        valid.sourceCoordinateScaleFactor);
+    if (!(composed > 0.0) || !std::isfinite(composed))
+        throw std::invalid_argument("canonical source-to-base scale is invalid");
+    return composed;
 }
 
 } // namespace vc::core::util

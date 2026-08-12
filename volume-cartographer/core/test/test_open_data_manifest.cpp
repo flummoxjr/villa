@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "OpenDataManifest.hpp"
+#include "OpenDataCoordinateIdentity.hpp"
 #include "OpenDataLasagna.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "OpenDataSampleProject.hpp"
@@ -349,6 +350,7 @@ TEST_CASE("Published Lasagna manifests match equivalent HTTPS and S3 locations")
 
     const auto first = matchOpenDataLasagnaManifest(manifest, https);
     const auto second = matchOpenDataLasagnaManifest(manifest, s3);
+    CHECK(findOpenDataLasagnaManifestMatches(manifest, https).size() == 1);
     REQUIRE(first.has_value());
     REQUIRE(second.has_value());
     CHECK(first->info.sampleId == "PHerc1299");
@@ -363,6 +365,81 @@ TEST_CASE("Published Lasagna manifests match equivalent HTTPS and S3 locations")
           "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1299/"
           "volumes/PHerc1299-20260309130042-volume.zarr");
     CHECK(second->info.originalVoxelSizeUm == doctest::Approx(7.91));
+    const auto coordinate =
+        coordinateIdentityForOpenDataLasagnaManifestMatch(*second);
+    REQUIRE(coordinate.has_value());
+    CHECK(coordinate->coordinateSpace == "PHerc1299/20260309130042@L1");
+    CHECK(coordinate->sourceCoordinateScaleFactor == 2);
+    CHECK(coordinate->sourceOriginalResolution == doctest::Approx(7.91));
+
+    auto ambiguous = manifest;
+    auto duplicate = ambiguous.samples.front().volumes.front();
+    duplicate.id = "different-volume";
+    duplicate.suffix = "PHerc1299-different-volume.zarr";
+    ambiguous.samples.front().volumes.push_back(std::move(duplicate));
+    CHECK(findOpenDataLasagnaManifestMatches(ambiguous, https).size() == 2);
+    CHECK_FALSE(matchOpenDataLasagnaManifest(ambiguous, https).has_value());
+}
+
+TEST_CASE("Selected local Lasagna paths retain independent Open Data provenance")
+{
+    const auto project = std::filesystem::temp_directory_path() /
+        "vc3d-selected-lasagna-provenance";
+    vc::project::Entry fiber{
+        "cache/fiber.lasagna.json",
+        {
+            std::string(kOpenDataLasagnaEntryTag),
+            std::string(kOpenDataLasagnaArtifactTagPrefix) +
+                "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
+                "PHerc1299/representations/predictions/fibers/run",
+            "vc-open-data-coordinate-space:PHerc1299/volume-a@L1",
+            "vc-open-data-source-path:s3://vesuvius-challenge-open-data/PHerc1299/volumes/volume-a.zarr",
+            "vc-open-data-source-coordinate-level:1",
+            "vc-open-data-source-coordinate-scale-factor:2",
+            "vc-open-data-source-original-resolution:7.91",
+        }};
+    vc::project::Entry normal{
+        "cache/normal.lasagna.json",
+        {
+            std::string(kOpenDataLasagnaEntryTag),
+            std::string(kOpenDataLasagnaArtifactTagPrefix) +
+                "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
+                "PHerc0332/representations/predictions/normals/run",
+            "vc-open-data-coordinate-space:PHerc0332/volume-b@L2",
+            "vc-open-data-source-path:s3://vesuvius-challenge-open-data/PHerc0332/volumes/volume-b.zarr",
+            "vc-open-data-source-coordinate-level:2",
+            "vc-open-data-source-coordinate-scale-factor:4",
+            "vc-open-data-source-original-resolution:7.91",
+        }};
+
+    CHECK(lasagnaEntryMatchesManifestLocation(
+        fiber, (project / fiber.location).string(), project));
+    CHECK(lasagnaEntryMatchesManifestLocation(
+        normal, (project / normal.location).string(), project));
+    CHECK_FALSE(lasagnaEntryMatchesManifestLocation(
+        fiber,
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
+        "PHerc0332/representations/predictions/normals/run/normal.lasagna.json",
+        project));
+
+    const auto fiberCoordinate = coordinateIdentityFromTags(fiber.tags);
+    const auto normalCoordinate = coordinateIdentityFromTags(normal.tags);
+    REQUIRE(fiberCoordinate.has_value());
+    REQUIRE(normalCoordinate.has_value());
+    CHECK_FALSE(vc::core::util::openDataCoordinatesShareBase(
+        *fiberCoordinate, *normalCoordinate));
+    CHECK_THROWS_WITH_AS(
+        validateOpenDataLasagnaMetricCoordinateSelection(
+            fiberCoordinate, std::nullopt, std::nullopt, true),
+        doctest::Contains("selected source volume has incomplete"),
+        std::runtime_error);
+    CHECK_NOTHROW(validateOpenDataLasagnaMetricCoordinateSelection(
+        fiberCoordinate, std::nullopt, std::nullopt, false));
+    CHECK_THROWS_WITH_AS(
+        validateOpenDataLasagnaMetricCoordinateSelection(
+            fiberCoordinate, normalCoordinate, fiberCoordinate, true),
+        doctest::Contains("does not match"),
+        std::runtime_error);
 }
 
 TEST_CASE("Open-data Lasagna attachment handles level artifacts independently")

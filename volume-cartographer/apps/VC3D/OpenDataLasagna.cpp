@@ -16,7 +16,6 @@
 #include <QXmlStreamReader>
 
 #include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <cmath>
 #include <fstream>
@@ -28,20 +27,6 @@
 
 namespace vc3d::opendata {
 namespace {
-
-std::string lowerCopy(std::string value)
-{
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
-}
-
-std::string trimSlashes(std::string value)
-{
-    while (!value.empty() && value.back() == '/') value.pop_back();
-    return value;
-}
 
 std::string safeComponent(std::string value)
 {
@@ -84,7 +69,8 @@ bool splitPrefixUrl(const std::string& rawUrl,
                     std::string& origin,
                     std::string& prefix)
 {
-    const auto url = trimSlashes(rawUrl);
+    auto url = rawUrl;
+    while (!url.empty() && url.back() == '/') url.pop_back();
     const auto scheme = url.find("://");
     if (scheme == std::string::npos) return false;
     const auto path = url.find('/', scheme + 3);
@@ -394,112 +380,6 @@ std::optional<ResolvedOpenDataLasagna> resolveForTags(
 
 } // namespace
 
-std::string lasagnaSourceManifestLocation(const vc::project::Entry& entry)
-{
-    const auto artifactUrl =
-        tagValue(entry.tags, kOpenDataLasagnaArtifactTagPrefix);
-    if (artifactUrl.empty())
-        return entry.location;
-    return joinOpenDataUrl(
-        artifactUrl, std::filesystem::path(entry.location).filename().string());
-}
-
-std::vector<OpenDataLasagnaInfo> lasagnaArtifacts(
-    const std::string& sampleId,
-    const OpenDataVolume& volume)
-{
-    std::vector<OpenDataLasagnaInfo> result;
-    const auto* source = preferredVolumeArtifact(volume);
-    const std::string sourceLocation = trimSlashes(source
-        ? (source->resolvedUrl.empty() ? source->sourcePath : source->resolvedUrl)
-        : std::string{});
-    for (std::size_t artifactIndex = 0;
-         artifactIndex < volume.artifacts.size(); ++artifactIndex) {
-        const auto& artifact = volume.artifacts[artifactIndex];
-        if (lowerCopy(artifact.type) != kLasagnaArtifactType) continue;
-        const auto url = trimSlashes(
-            artifact.resolvedUrl.empty() ? artifact.sourcePath : artifact.resolvedUrl);
-        if (url.empty()) continue;
-        OpenDataLasagnaInfo info;
-        info.sampleId = sampleId;
-        info.volumeId = volume.id;
-        info.artifactIndex = artifactIndex;
-        info.artifactUrl = url;
-        info.sourceVolumeLocation = sourceLocation;
-        info.modelId = artifact.modelId.value_or(std::string{});
-        info.originalVoxelSizeUm = volume.pixelSizeUm;
-        info.fiberInference = lowerCopy(url).find(
-            "/representations/predictions/fibers/") != std::string::npos;
-        if (!artifact.levelParameterPresent || !artifact.sourceCoordinateLevel)
-            continue;
-        info.sourceCoordinateLevel = *artifact.sourceCoordinateLevel;
-        info.levelWasExplicit = true;
-        info.lasagnaVersionPresent = artifact.lasagnaVersionPresent;
-        info.lasagnaVersion = artifact.lasagnaVersion;
-        info.sourceToBasePresent = artifact.sourceToBasePresent;
-        info.sourceToBase = artifact.sourceToBase;
-        info.baseShapeZYX = volume.shapeZYX;
-        const auto duplicate = std::find_if(result.begin(), result.end(), [&](const auto& item) {
-            return item.artifactUrl == info.artifactUrl &&
-                   item.modelId == info.modelId &&
-                   item.sourceCoordinateLevel == info.sourceCoordinateLevel;
-        });
-        if (duplicate == result.end()) result.push_back(std::move(info));
-    }
-    return result;
-}
-
-std::optional<OpenDataLasagnaManifestMatch> matchOpenDataLasagnaManifest(
-    const OpenDataManifest& manifest,
-    const std::string& location)
-{
-    const std::string requested = vc::canonicalRemoteObjectLocation(location);
-    const auto slash = requested.find_last_of('/');
-    if (slash == std::string::npos || !requested.ends_with(".lasagna.json"))
-        return std::nullopt;
-    const std::string filename = requested.substr(slash + 1);
-    std::vector<OpenDataLasagnaManifestMatch> matches;
-    for (const auto& sample : manifest.samples) {
-        for (const auto& volume : sample.volumes) {
-            for (const auto& info : lasagnaArtifacts(sample.id, volume)) {
-                const std::string artifact =
-                    vc::canonicalRemoteObjectLocation(info.artifactUrl);
-                if (!requested.starts_with(artifact + "/"))
-                    continue;
-                const auto* source = preferredVolumeArtifact(volume);
-                if (!source)
-                    continue;
-                const std::string sourceLocation = source->resolvedUrl.empty()
-                    ? source->sourcePath : source->resolvedUrl;
-                if (sourceLocation.empty())
-                    continue;
-                std::string canonicalLocation =
-                    joinOpenDataUrl(info.artifactUrl, filename);
-                const auto fragment = location.find('#');
-                const auto query = location.find('?');
-                if (query != std::string::npos &&
-                    (fragment == std::string::npos || query < fragment)) {
-                    canonicalLocation += location.substr(
-                        query,
-                        fragment == std::string::npos
-                            ? std::string::npos
-                            : fragment - query);
-                }
-                matches.push_back({
-                    info,
-                    std::move(canonicalLocation),
-                    sourceLocation,
-                    volume.suffix,
-                    volume.pixelSizeUm,
-                });
-            }
-        }
-    }
-    return matches.size() == 1
-        ? std::optional<OpenDataLasagnaManifestMatch>(std::move(matches.front()))
-        : std::nullopt;
-}
-
 std::filesystem::path lasagnaCacheDir(
     const std::filesystem::path& remoteCacheRoot,
     const OpenDataLasagnaInfo& info)
@@ -613,7 +493,8 @@ int attachOpenDataLasagna(VolumePkg& pkg,
         const auto infos = lasagnaArtifacts(sample.id, volume);
         const bool hasLasagnaArtifact = std::any_of(
             volume.artifacts.begin(), volume.artifacts.end(), [](const auto& artifact) {
-                return lowerCopy(artifact.type) == kLasagnaArtifactType;
+                return classifyDerivedRepresentation(artifact) ==
+                    OpenDataRepresentationKind::Lasagna;
             });
         if (infos.empty() && hasLasagnaArtifact) {
             if (messages) messages->push_back(

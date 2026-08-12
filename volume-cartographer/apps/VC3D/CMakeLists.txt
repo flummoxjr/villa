@@ -43,7 +43,6 @@ set(srcs
     LineAnnotationGeneratedViews.hpp
     OpenDataCatalogWindow.cpp
     OpenDataCatalogWindow.hpp
-    OpenDataManifest.cpp
     OpenDataLasagna.cpp
     OpenDataLasagna.hpp
     OpenDataManifest.hpp
@@ -336,6 +335,7 @@ target_link_libraries(VC3D
     vc_core
     vc_atlas
     vc_lasagna
+    open_data_catalog
     vc_fiber_tracer
     vc_tracer
     vc_flattening

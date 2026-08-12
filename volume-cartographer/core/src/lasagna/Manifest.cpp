@@ -1,5 +1,7 @@
 #include "vc/lasagna/Manifest.hpp"
 
+#include "vc/core/util/OpenDataCoordinateProvenance.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -167,6 +169,9 @@ LasagnaDatasetManifest LasagnaDatasetManifest::parseText(
     if (!(manifest.sourceToBase > 0.0) || !std::isfinite(manifest.sourceToBase)) {
         throw std::runtime_error("Lasagna manifest source_to_base must be positive");
     }
+    manifest.coordinateIdentity =
+        vc::core::util::parseOpenDataCoordinateProvenance(
+            root, "Lasagna manifest");
     if (root.contains("base_shape_zyx")) {
         const auto& shape = root.at("base_shape_zyx");
         if (!shape.is_array() || shape.size() != 3 ||

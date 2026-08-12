@@ -86,6 +86,45 @@ TEST_CASE("LasagnaDatasetManifest parses channel groups from canonical Lasagna J
     fs::remove_all(dir);
 }
 
+TEST_CASE("Lasagna manifests parse only complete Open Data coordinate provenance")
+{
+    const auto manifest = vc::lasagna::LasagnaDatasetManifest::parseText(R"({
+        "version": 2,
+        "source_to_base": 1.0,
+        "vc_open_data_coordinate_space": "PHerc1299/20260309130042@L1",
+        "vc_open_data_source_path": "s3://vesuvius-challenge-open-data/PHerc1299/volumes/20260309130042.zarr",
+        "vc_open_data_source_coordinate_level": 1,
+        "vc_open_data_source_coordinate_scale_factor": 2,
+        "vc_open_data_source_original_resolution": 7.91,
+        "groups": {}
+    })");
+    REQUIRE(manifest.coordinateIdentity.has_value());
+    CHECK(manifest.coordinateIdentity->sampleId == "PHerc1299");
+    CHECK(manifest.coordinateIdentity->volumeId == "20260309130042");
+    CHECK(manifest.coordinateIdentity->sourceCoordinateLevel == 1);
+
+    CHECK_THROWS_WITH_AS(
+        vc::lasagna::LasagnaDatasetManifest::parseText(R"({
+            "version": 2,
+            "vc_open_data_coordinate_space": "PHerc1299/20260309130042@L1",
+            "groups": {}
+        })"),
+        doctest::Contains("incomplete Open Data coordinate provenance"),
+        std::runtime_error);
+    CHECK_THROWS_WITH_AS(
+        vc::lasagna::LasagnaDatasetManifest::parseText(R"({
+            "version": 2,
+            "vc_open_data_coordinate_space": "PHerc1299/20260309130042@L1",
+            "vc_open_data_source_path": "s3://vesuvius-challenge-open-data/source.zarr",
+            "vc_open_data_source_coordinate_level": 1,
+            "vc_open_data_source_coordinate_scale_factor": 4,
+            "vc_open_data_source_original_resolution": 7.91,
+            "groups": {}
+        })"),
+        doctest::Contains("scale factor must equal 2^level"),
+        std::runtime_error);
+}
+
 TEST_CASE("LasagnaDataset wraps manifest and reports missing normal source")
 {
     auto manifest = vc::lasagna::LasagnaDatasetManifest::parseText(R"({

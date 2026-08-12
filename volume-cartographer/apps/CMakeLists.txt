@@ -2,6 +2,18 @@ if(NOT VC_BUILD_APPS)
     return()
 endif()
 
+# Qt-free Open Data catalog parsing and published-manifest identity matching.
+# Kept separate from VC3D so headless tools enforce the same provenance rules.
+# An object library keeps this helper reusable by the GUI and headless CLI
+# without requiring a static archive. That matters for macOS builds where the
+# configured system ar may not understand newer Clang thin-LTO bitcode.
+add_library(open_data_catalog OBJECT
+    VC3D/OpenDataManifest.cpp
+    VC3D/OpenDataLasagnaCatalog.cpp)
+target_include_directories(open_data_catalog PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/VC3D)
+target_link_libraries(open_data_catalog PUBLIC vc_core)
+
 ############
 # GUI Apps #
 ############
@@ -139,7 +151,8 @@ add_executable(vc_lasagna_line_probe src/vc_lasagna_line_probe.cpp)
 target_link_libraries(vc_lasagna_line_probe vc_lasagna opencv_imgcodecs opencv_imgproc)
 
 add_executable(vc_fiber_trace_metric src/vc_fiber_trace_metric.cpp)
-target_link_libraries(vc_fiber_trace_metric vc_fiber_tracer vc_lasagna)
+target_link_libraries(vc_fiber_trace_metric
+    vc_fiber_tracer vc_lasagna open_data_catalog)
 
 add_executable(vc_lasagna_maxflow_graph src/vc_lasagna_maxflow_graph.cpp)
 target_link_libraries(vc_lasagna_maxflow_graph vc_lasagna)

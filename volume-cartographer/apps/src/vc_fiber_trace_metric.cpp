@@ -1,6 +1,11 @@
+#include "OpenDataLasagna.hpp"
+#include "OpenDataManifest.hpp"
+
 #include "vc/fiber_tracer/FiberTrace.hpp"
+#include "vc/fiber_tracer/FiberTraceMetric.hpp"
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LasagnaNormalSampler.hpp"
+#include "vc/core/util/RemoteFileCache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,9 +26,10 @@ using vc::fiber_tracer::FiberTraceConfig;
 
 struct CliOptions {
     std::string fiberManifest;
-    std::filesystem::path fiberJson;
+    std::string fiberJson;
     std::string normalManifest;
     std::filesystem::path remoteCacheDir;
+    std::filesystem::path openDataCatalog;
     std::optional<double> voxelSizeUm;
     double errorThresholdBaseVoxels = 20.0;
     size_t cacheBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -45,7 +51,8 @@ void printUsage(const char* argv0)
         << " --normal-manifest <lasagna.lasagna.json> [options]\n\n"
         << "Options:\n"
         << "  --normal-manifest PATH          required Lasagna normal manifest for tangent/normal smoothness\n"
-        << "  --remote-cache-dir PATH         required for remote HTTP/S3 Lasagna manifests\n"
+        << "  --remote-cache-dir PATH         required for remote HTTP/S3 manifests or fiber JSON\n"
+        << "  --open-data-catalog PATH        cached Open Data metadata.json used to prove published remote manifests\n"
         << "  --voxel-size-um N               base-voxel size in micrometers for err/m output\n"
         << "  --inference-scaledown-power N   prediction output scaledown relative to trace voxels, as 2^N [2]\n"
         << "  --step-voxels N                 trace step in manifest trace voxels [4]\n"
@@ -158,6 +165,11 @@ CliOptions parseArgs(int argc, char** argv)
         } else if (arg == "--remote-cache-dir") {
             options.remoteCacheDir =
                 requireValue(i, argc, argv, "remote-cache-dir");
+        } else if (arg == "--open-data-catalog") {
+            const auto value = requireValue(i, argc, argv, "open-data-catalog");
+            if (vc::lasagna::isRemoteLasagnaLocation(value))
+                failOption("--open-data-catalog must be a local cached file");
+            options.openDataCatalog = value;
         } else if (arg == "--voxel-size-um") {
             options.voxelSizeUm =
                 parseDouble(requireValue(i, argc, argv, "voxel-size-um"),
@@ -296,13 +308,69 @@ CliOptions parseArgs(int argc, char** argv)
             "--normal-manifest is required; pass the Lasagna normal manifest used for "
             "tangent/normal smoothness");
     }
-    const bool usesRemoteManifest =
+    const bool usesRemoteInput =
         vc::lasagna::isRemoteLasagnaLocation(options.fiberManifest) ||
-        vc::lasagna::isRemoteLasagnaLocation(options.normalManifest);
-    if (usesRemoteManifest && options.remoteCacheDir.empty()) {
-        failOption("remote Lasagna manifests require --remote-cache-dir");
+        vc::lasagna::isRemoteLasagnaLocation(options.normalManifest) ||
+        vc::lasagna::isRemoteLasagnaLocation(options.fiberJson);
+    if (usesRemoteInput && options.remoteCacheDir.empty()) {
+        failOption("remote manifests or fiber JSON require --remote-cache-dir");
     }
     return options;
+}
+
+std::optional<std::filesystem::path> resolveCatalogPath(
+    const CliOptions& options)
+{
+    if (!options.openDataCatalog.empty()) {
+        if (!std::filesystem::is_regular_file(options.openDataCatalog)) {
+            failOption("--open-data-catalog is not a readable regular file: " +
+                       options.openDataCatalog.string());
+        }
+        return options.openDataCatalog;
+    }
+
+    // Lasagna Manager keeps its validated catalog under <cache>/catalog.
+    // Also accept VC3D's relative open-data-catalog layout when callers pass
+    // that application's cache root explicitly. No platform-specific GUI
+    // cache API is needed by this headless executable.
+    for (const auto& relative : {
+             std::filesystem::path("catalog") / "metadata.json",
+             std::filesystem::path("open-data-catalog") / "metadata.json",
+         }) {
+        const auto candidate = options.remoteCacheDir / relative;
+        if (std::filesystem::is_regular_file(candidate))
+            return candidate;
+    }
+    return std::nullopt;
+}
+
+std::optional<vc::core::util::OpenDataCoordinateIdentity>
+coordinateForPublishedManifest(
+    const vc3d::opendata::OpenDataManifest& catalog,
+    const std::string& location,
+    const char* name)
+{
+    const auto matches =
+        vc3d::opendata::findOpenDataLasagnaManifestMatches(catalog, location);
+    // A catalog is an additional source of proof, not an allow-list. Published
+    // manifests may carry complete embedded provenance even when a stale or
+    // deliberately scoped catalog does not contain that artifact.
+    if (matches.empty())
+        return std::nullopt;
+    if (matches.size() != 1) {
+        throw std::runtime_error(
+            std::string(name) +
+            " manifest has ambiguous Open Data catalog provenance");
+    }
+    const auto coordinate =
+        vc3d::opendata::coordinateIdentityForOpenDataLasagnaManifestMatch(
+            matches.front());
+    if (!coordinate) {
+        throw std::runtime_error(
+            std::string(name) +
+            " catalog record has incomplete coordinate provenance");
+    }
+    return coordinate;
 }
 
 std::string formatDuration(double seconds)
@@ -338,43 +406,57 @@ int main(int argc, char** argv)
     try {
         const CliOptions options = parseArgs(argc, argv);
 
-        vc::lasagna::LasagnaDatasetOpenOptions datasetOptions;
-        datasetOptions.remoteCacheRoot = options.remoteCacheDir;
+        vc::fiber_tracer::FiberTraceMetricRequest metricRequest;
+        metricRequest.fiberManifestLocation = options.fiberManifest;
+        if (vc::lasagna::isRemoteLasagnaLocation(options.fiberJson)) {
+            metricRequest.fiberLocation = options.fiberJson;
+            metricRequest.requireFiberCoordinateIdentity = true;
+        } else {
+            metricRequest.fiberJsonPath = options.fiberJson;
+        }
+        metricRequest.normalManifestLocation = options.normalManifest;
+        metricRequest.remoteCacheDir = options.remoteCacheDir;
+        metricRequest.voxelSizeUm = options.voxelSizeUm;
+        metricRequest.errorThresholdBaseVoxels = options.errorThresholdBaseVoxels;
+        metricRequest.cacheBytes = options.cacheBytes;
+        metricRequest.inferenceScaledownPower = options.inferenceScaledownPower;
+        metricRequest.trace = options.trace;
+        metricRequest.requireCoordinateIdentity =
+            vc::lasagna::isRemoteLasagnaLocation(options.fiberManifest) ||
+            vc::lasagna::isRemoteLasagnaLocation(options.normalManifest);
+        if (metricRequest.requireCoordinateIdentity) {
+            const auto catalogPath = resolveCatalogPath(options);
+            if (catalogPath) {
+                const auto catalog = vc3d::opendata::loadOpenDataManifestFile(
+                    *catalogPath,
+                    std::string(vc3d::opendata::kDefaultManifestUrl));
+                if (vc::lasagna::isRemoteLasagnaLocation(options.fiberManifest)) {
+                    metricRequest.predictionCoordinate =
+                        coordinateForPublishedManifest(
+                            catalog, options.fiberManifest, "fiber prediction");
+                }
+                if (vc::lasagna::isRemoteLasagnaLocation(options.normalManifest)) {
+                    metricRequest.normalCoordinate = coordinateForPublishedManifest(
+                        catalog, options.normalManifest, "normal");
+                }
+            }
+        }
 
-        const auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(
-            options.fiberManifest,
-            datasetOptions);
-        const auto traceScales =
-            vc::fiber_tracer::resolveFiberPredictionTraceScales(
-                openedDataset.manifest(),
-                options.inferenceScaledownPower);
-        const double workingToBaseScale = traceScales.traceToBaseScale;
-        auto predictionManifest = openedDataset.manifest();
-        predictionManifest.workingToBaseScale = workingToBaseScale;
-        const vc::lasagna::LasagnaDataset dataset(std::move(predictionManifest));
-        const vc::fiber_tracer::FiberPredictionField predictions(
-            dataset,
-            options.cacheBytes);
-
-        std::optional<vc::lasagna::LasagnaDataset> normalDataset;
-        std::optional<vc::lasagna::LasagnaNormalSampler> normalSampler;
-        vc::lasagna::LasagnaDatasetOpenOptions normalDatasetOptions;
-        normalDatasetOptions.workingToBaseScale = workingToBaseScale;
-        normalDatasetOptions.remoteCacheRoot = options.remoteCacheDir;
-        normalDataset.emplace(vc::lasagna::LasagnaDataset::openLocation(
-            options.normalManifest,
-            normalDatasetOptions));
-        normalSampler.emplace(
-            *normalDataset,
-            vc::lasagna::LasagnaNormalSamplerOptions{options.cacheBytes});
-        const vc::lasagna::NormalSampler* normalSamplerPtr = &*normalSampler;
-
-        const auto fiber = vc::fiber_tracer::loadFiberJson(options.fiberJson);
-        if (!options.quiet) {
+        using Clock = std::chrono::steady_clock;
+        const auto wallStart = Clock::now();
+        auto lastProgress = Clock::now();
+        const auto prepared = [&](
+            const vc::fiber_tracer::FiberInput& fiber,
+            const vc::fiber_tracer::FiberPredictionTraceScales& traceScales) {
+            if (options.quiet)
+                return;
             std::cout
                 << "vc_fiber_trace_metric input fiber_manifest="
-                << options.fiberManifest
-                << " fiber_json=" << options.fiberJson
+                << vc::core::util::redactedRemoteLocation(
+                       options.fiberManifest)
+                << " fiber_json="
+                << vc::core::util::redactedRemoteLocation(
+                       options.fiberJson)
                 << " control_points=" << fiber.controlPointsXyzBase.size()
                 << " segments=" << (fiber.controlPointsXyzBase.size() - 1)
                 << " derived_trace_to_base=" << traceScales.traceToBaseScale
@@ -386,23 +468,9 @@ int main(int argc, char** argv)
                 << (options.trace.parallelThreads > 0
                         ? std::to_string(options.trace.parallelThreads)
                         : std::string("auto"))
-                << " normal_sampler=" << (normalSamplerPtr != nullptr ? "on" : "off")
+                << " normal_sampler=on"
                 << '\n';
-        }
-
-        vc::fiber_tracer::FiberTraceWholeFiberMetricRequest request;
-        request.fiber = fiber;
-        request.workingToBaseScale = workingToBaseScale;
-        request.errorThresholdBaseVoxels = options.errorThresholdBaseVoxels;
-        request.voxelSizeUm = options.voxelSizeUm;
-        request.config = options.trace;
-        vc::fiber_tracer::FiberTraceProfile profile;
-        request.config.profile = &profile;
-
-        using Clock = std::chrono::steady_clock;
-        const auto wallStart = Clock::now();
-        const std::clock_t cpuStart = std::clock();
-        auto lastProgress = Clock::now();
+        };
 
         const auto progress = [&](const vc::fiber_tracer::FiberTraceWholeFiberProgress& event) {
             if (options.quiet)
@@ -454,17 +522,12 @@ int main(int argc, char** argv)
                 std::cout << '\n';
         };
 
-        const auto result = vc::fiber_tracer::traceWholeFiberMetric(
-            predictions,
-            request,
-            normalSamplerPtr,
-            progress);
-        const auto wallEnd = Clock::now();
-        const std::clock_t cpuEnd = std::clock();
-        const double wallSeconds =
-            std::chrono::duration<double>(wallEnd - wallStart).count();
-        const double cpuSeconds =
-            static_cast<double>(cpuEnd - cpuStart) / static_cast<double>(CLOCKS_PER_SEC);
+        const auto metricOutput = vc::fiber_tracer::runFiberTraceMetric(
+            metricRequest, progress, prepared);
+        const auto& result = metricOutput.metric;
+        const auto& profile = metricOutput.profile;
+        const double wallSeconds = metricOutput.wallSeconds;
+        const double cpuSeconds = metricOutput.cpuSeconds;
 
         std::cout << "native_trace2cp_fiber err/kvx=" << std::fixed
                   << std::setprecision(1) << result.restartsPerKvx
@@ -473,6 +536,8 @@ int main(int argc, char** argv)
                   << " lookahead_retry_recovered="
                   << result.lookaheadRetryRecoveredCount
                   << " segments=" << result.segmentCount << '\n';
+        if (metricOutput.synthesizedEndpointAnchors)
+            std::cout << "native_trace2cp_fiber synthesized_endpoint_anchors=true\n";
         if (result.restartsPerMeter.has_value()) {
             std::cout << "native_trace2cp_fiber err/m=" << std::fixed
                       << std::setprecision(1) << *result.restartsPerMeter;

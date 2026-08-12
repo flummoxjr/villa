@@ -66,4 +66,19 @@ TEST_CASE("published manifest transforms resolve across Open Data levels")
     CHECK(vc::core::util::openDataManifestTransformIsCompatible(normalsL2, 1.0));
     CHECK(vc::core::util::openDataManifestTransformIsCompatible(normalsL2, 4.0));
     CHECK_FALSE(vc::core::util::openDataManifestTransformIsCompatible(fiberL1, 3.0));
+
+    // Published Lasagna manifests express source_to_base relative to the
+    // catalog source view. The native metric must compose the view level once
+    // so L1 predictions and L2 normals address the same canonical L0 space.
+    CHECK(vc::core::util::openDataSourceToCanonicalBase(1.0, fiberL1)
+          == doctest::Approx(2.0));
+    CHECK(vc::core::util::openDataSourceToCanonicalBase(1.0, normalsL2)
+          == doctest::Approx(4.0));
+    CHECK(vc::core::util::openDataSourceToCanonicalBase(2.0, normalsL2)
+          == doctest::Approx(8.0));
+    CHECK(vc::core::util::openDataSourceToCanonicalBase(2.0, std::nullopt)
+          == doctest::Approx(2.0));
+    CHECK_THROWS_AS(
+        vc::core::util::openDataSourceToCanonicalBase(0.0, fiberL1),
+        std::invalid_argument);
 }

@@ -2,6 +2,8 @@
 
 #include "OpenDataManifest.hpp"
 
+#include "vc/core/util/OpenDataCoordinateIdentity.hpp"
+
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -47,9 +49,30 @@ struct OpenDataLasagnaManifestMatch {
 
 // Match one concrete .lasagna.json object to exactly one catalog artifact.
 // Equivalent HTTPS, S3, and regional-S3 spellings share the same identity.
+[[nodiscard]] std::vector<OpenDataLasagnaManifestMatch>
+findOpenDataLasagnaManifestMatches(const OpenDataManifest& manifest,
+                                   const std::string& location);
+
 [[nodiscard]] std::optional<OpenDataLasagnaManifestMatch>
 matchOpenDataLasagnaManifest(const OpenDataManifest& manifest,
                              const std::string& location);
+
+// Build the complete, validated coordinate identity represented by a unique
+// catalogue match. An empty result means the catalog record is incomplete and
+// must not be used to authorize remote metric streaming.
+[[nodiscard]] std::optional<vc::core::util::OpenDataCoordinateIdentity>
+coordinateIdentityForOpenDataLasagnaManifestMatch(
+    const OpenDataLasagnaManifestMatch& match);
+
+// Validate identities already known before a metric worker is launched. A
+// selected source view cannot remain untagged once either manifest proves its
+// Open Data identity. Missing manifest identities are enforced by the metric
+// core after the manifests have been opened.
+void validateOpenDataLasagnaMetricCoordinateSelection(
+    const std::optional<vc::core::util::OpenDataCoordinateIdentity>& prediction,
+    const std::optional<vc::core::util::OpenDataCoordinateIdentity>& normal,
+    const std::optional<vc::core::util::OpenDataCoordinateIdentity>& source,
+    bool hasSelectedSourceView);
 
 struct ResolvedOpenDataLasagna {
     std::filesystem::path manifestPath;
@@ -64,6 +87,14 @@ struct ResolvedOpenDataLasagna {
 // project location for an ordinary entry.
 [[nodiscard]] std::string lasagnaSourceManifestLocation(
     const vc::project::Entry& entry);
+
+// Compare the stored project path independently of the optional published
+// artifact tag. This lets a selected, locally materialized manifest retain its
+// catalog provenance even though lasagnaSourceManifestLocation() is remote.
+[[nodiscard]] bool lasagnaEntryMatchesManifestLocation(
+    const vc::project::Entry& entry,
+    const std::string& requestedLocation,
+    const std::filesystem::path& projectDirectory = {});
 
 [[nodiscard]] std::vector<OpenDataLasagnaInfo> lasagnaArtifacts(
     const std::string& sampleId,

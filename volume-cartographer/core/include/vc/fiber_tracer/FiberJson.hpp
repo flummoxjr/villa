@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vc/core/util/OpenDataCoordinateIdentity.hpp"
+#include "vc/core/util/OpenDataCoordinateProvenance.hpp"
 
 #include <algorithm>
 #include <array>
@@ -246,37 +246,8 @@ inline Vc3dFiberJson parseVc3dFiberJson(const nlohmann::json& root,
         throw std::runtime_error(context + " optimization_mode is invalid");
     }
 
-    constexpr std::array<const char*, 5> coordinateKeys{
-        "vc_open_data_coordinate_space",
-        "vc_open_data_source_path",
-        "vc_open_data_source_coordinate_level",
-        "vc_open_data_source_coordinate_scale_factor",
-        "vc_open_data_source_original_resolution",
-    };
-    const bool hasCoordinate = std::any_of(
-        coordinateKeys.begin(), coordinateKeys.end(),
-        [&](const char* key) { return root.contains(key); });
-    if (hasCoordinate) {
-        for (const char* key : coordinateKeys) {
-            if (!root.contains(key))
-                throw std::runtime_error(context + " has incomplete Open Data coordinate provenance");
-        }
-        try {
-            auto identity = vc::core::util::validateOpenDataCoordinateIdentity({
-                root.at("vc_open_data_coordinate_space").get<std::string>(),
-                root.at("vc_open_data_source_path").get<std::string>(),
-                root.at("vc_open_data_source_coordinate_level").get<int>(),
-                root.at("vc_open_data_source_coordinate_scale_factor").get<std::uint64_t>(),
-                root.at("vc_open_data_source_original_resolution").get<double>(),
-            });
-            if (identity.sourcePath.empty() || !(identity.sourceOriginalResolution > 0.0))
-                throw std::invalid_argument("coordinate source path and resolution are required");
-            fiber.coordinateIdentity = std::move(identity);
-        } catch (const std::exception& error) {
-            throw std::runtime_error(
-                context + " has invalid Open Data coordinate provenance: " + error.what());
-        }
-    }
+    fiber.coordinateIdentity =
+        vc::core::util::parseOpenDataCoordinateProvenance(root, context);
 
     fiber.linePoints = vc3dFiberPointArrayFromJson(
         root, "line_points", fiber.version, context);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vc/core/util/OpenDataCoordinateIdentity.hpp"
 #include "vc/core/util/RemoteAuth.hpp"
 
 #include <filesystem>
@@ -57,6 +58,10 @@ struct LasagnaDatasetManifest {
     // multiplied by this value to obtain the dataset's base-volume L0 point.
     // It is not serialized into the Lasagna manifest.
     double workingToBaseScale = 1.0;
+    // Optional immutable identity of the Open Data source view represented by
+    // this manifest. This is parsed only from the complete canonical tag set;
+    // locations are never interpreted as provenance.
+    std::optional<vc::core::util::OpenDataCoordinateIdentity> coordinateIdentity;
     std::optional<std::array<std::size_t, 3>> baseShapeZYX;
     std::optional<std::filesystem::path> initShellDir;
     std::vector<LasagnaChannelGroup> groups;

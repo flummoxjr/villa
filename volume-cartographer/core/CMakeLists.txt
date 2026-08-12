@@ -191,6 +191,7 @@ target_link_libraries(vc_atlas PUBLIC vc_core vc_lasagna PRIVATE Ceres::ceres)
 
 add_library(vc_fiber_tracer
     src/fiber_tracer/FiberTrace.cpp
+    src/fiber_tracer/FiberTraceMetric.cpp
 )
 target_link_libraries(vc_fiber_tracer PUBLIC vc_core vc_lasagna)
 if(VC_TESTING)

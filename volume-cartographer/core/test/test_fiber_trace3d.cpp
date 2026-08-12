@@ -2,15 +2,26 @@
 #include <doctest/doctest.h>
 
 #include "vc/fiber_tracer/FiberTrace.hpp"
+#include "vc/fiber_tracer/FiberTraceMetric.hpp"
 #include "vc/lasagna/ChannelSampler.hpp"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace {
+
+std::filesystem::path writeFiberFixture(const std::string& name,
+                                        const std::string& json)
+{
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream(path) << json;
+    return path;
+}
 
 class StraightPrediction final : public vc::fiber_tracer::FiberPredictionSource {
 public:
@@ -1433,4 +1444,294 @@ TEST_CASE("native fiber extrapolation fails at invalid start or first step")
     CHECK(result.reason == "no_valid_candidates");
     REQUIRE(result.points.size() == 1);
     CHECK(result.points.front()[0] == doctest::Approx(4.0));
+}
+
+TEST_CASE("fiber JSON coordinate provenance converts tagged points to L0")
+{
+    const auto path = writeFiberFixture(
+        "vc3d-fiber-coordinate-l2.json",
+        R"({
+          "type":"vc3d_fiber","version":1,
+          "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L2",
+          "vc_open_data_source_path":"s3://vesuvius-challenge-open-data/PHerc1299/volumes/source.zarr",
+          "vc_open_data_source_coordinate_level":2,
+          "vc_open_data_source_coordinate_scale_factor":4,
+          "vc_open_data_source_original_resolution":2.399,
+          "line_points":[[1,2,3],[2,2,3],[3,2,3]],
+          "control_points":[[1,2,3],[3,2,3]]
+        })");
+    const auto fiber = vc::fiber_tracer::loadFiberJson(path);
+    REQUIRE(fiber.coordinateIdentity.has_value());
+    CHECK(fiber.coordinateIdentity->sampleId == "PHerc1299");
+    CHECK((fiber.linePointsXyzBase.front() == cv::Vec3d{4, 8, 12}));
+    CHECK((fiber.controlPointsXyzBase.back() == cv::Vec3d{12, 8, 12}));
+    CHECK((fiber.controlPointLineIndices == std::vector<size_t>{0, 2}));
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("fiber JSON rejects incomplete or inconsistent coordinate provenance")
+{
+    const auto path = writeFiberFixture(
+        "vc3d-fiber-bad-coordinate.json",
+        R"({
+          "type":"vc3d_fiber","version":1,
+          "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L2",
+          "vc_open_data_source_path":"s3://vesuvius-challenge-open-data/source.zarr",
+          "vc_open_data_source_coordinate_level":2,
+          "vc_open_data_source_coordinate_scale_factor":2,
+          "vc_open_data_source_original_resolution":2.399,
+          "line_points":[[1,2,3],[2,2,3]],
+          "control_points":[[1,2,3],[2,2,3]]
+        })");
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::loadFiberJson(path),
+        doctest::Contains("scale factor must equal 2^level"),
+        std::runtime_error);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("whole-fiber metric preparation synthesizes only missing endpoint anchors")
+{
+    const auto path = writeFiberFixture(
+        "vc3d-fiber-one-control.json",
+        R"({"type":"vc3d_fiber","version":1,
+             "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+             "control_points":[[1,0,0]]})");
+    auto fiber = vc::fiber_tracer::loadFiberJson(path);
+    CHECK(vc::fiber_tracer::prepareFiberForWholeFiberMetric(fiber));
+    CHECK((fiber.controlPointLineIndices == std::vector<size_t>{0, 1, 2}));
+    CHECK(fiber.controlPointsXyzBase == fiber.linePointsXyzBase);
+    const auto controls = fiber.controlPointsXyzBase;
+    CHECK_FALSE(vc::fiber_tracer::prepareFiberForWholeFiberMetric(fiber));
+    CHECK(fiber.controlPointsXyzBase == controls);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("fiber metric validates manifest provenance before opening Zarr arrays")
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+        "vc3d-fiber-metric-provenance";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto fiberPath = dir / "fiber.json";
+    std::ofstream(fiberPath) << R"({
+      "type":"vc3d_fiber","version":1,
+      "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+      "control_points":[[0,0,0],[2,0,0]]
+    })";
+
+    const auto predictionPath = dir / "prediction.lasagna.json";
+    const auto normalPath = dir / "normal.lasagna.json";
+    std::ofstream(predictionPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "groups":{"prediction":{"zarr":"missing-prediction.zarr","scaledown":2,
+        "channels":["presence","nx","ny"]}}
+    })";
+    std::ofstream(normalPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "groups":{"normal":{"zarr":"missing-normal.zarr","scaledown":2,
+        "channels":["grad_mag","nx","ny"]}}
+    })";
+
+    vc::fiber_tracer::FiberTraceMetricRequest request;
+    request.fiberManifestLocation = predictionPath.string();
+    request.normalManifestLocation = normalPath.string();
+    request.fiberJsonPath = fiberPath;
+    request.requireCoordinateIdentity = true;
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "metric manifests require unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("fiber metric rejects a tagged and untagged local manifest pair")
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+        "vc3d-fiber-metric-partial-local-provenance";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto fiberPath = dir / "fiber.json";
+    std::ofstream(fiberPath) << R"({
+      "type":"vc3d_fiber","version":1,
+      "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+      "control_points":[[0,0,0],[2,0,0]]
+    })";
+
+    const auto predictionPath = dir / "prediction.lasagna.json";
+    const auto normalPath = dir / "normal.lasagna.json";
+    std::ofstream(predictionPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L1",
+      "vc_open_data_source_path":"s3://vesuvius-challenge-open-data/PHerc1299/volumes/source.zarr",
+      "vc_open_data_source_coordinate_level":1,
+      "vc_open_data_source_coordinate_scale_factor":2,
+      "vc_open_data_source_original_resolution":7.91,
+      "groups":{"prediction":{"zarr":"missing-prediction.zarr","scaledown":2,
+        "channels":["presence","nx","ny"]}}
+    })";
+    std::ofstream(normalPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "groups":{"normal":{"zarr":"missing-normal.zarr","scaledown":2,
+        "channels":["grad_mag","nx","ny"]}}
+    })";
+
+    vc::fiber_tracer::FiberTraceMetricRequest request;
+    request.fiberManifestLocation = predictionPath.string();
+    request.normalManifestLocation = normalPath.string();
+    request.fiberJsonPath = fiberPath;
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "metric manifests require unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("fiber and source provenance require manifest coordinate identities")
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+        "vc3d-fiber-metric-tagged-input-requirements";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto fiberPath = dir / "fiber.json";
+    std::ofstream(fiberPath) << R"({
+      "type":"vc3d_fiber","version":1,
+      "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L0",
+      "vc_open_data_source_path":"s3://vesuvius-challenge-open-data/PHerc1299/volumes/source.zarr",
+      "vc_open_data_source_coordinate_level":0,
+      "vc_open_data_source_coordinate_scale_factor":1,
+      "vc_open_data_source_original_resolution":7.91,
+      "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+      "control_points":[[0,0,0],[2,0,0]]
+    })";
+
+    const auto predictionPath = dir / "prediction.lasagna.json";
+    const auto normalPath = dir / "normal.lasagna.json";
+    std::ofstream(predictionPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "groups":{"prediction":{"zarr":"missing-prediction.zarr","scaledown":2,
+        "channels":["presence","nx","ny"]}}
+    })";
+    std::ofstream(normalPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "groups":{"normal":{"zarr":"missing-normal.zarr","scaledown":2,
+        "channels":["grad_mag","nx","ny"]}}
+    })";
+
+    vc::fiber_tracer::FiberTraceMetricRequest request;
+    request.fiberManifestLocation = predictionPath.string();
+    request.normalManifestLocation = normalPath.string();
+    request.fiberJsonPath = fiberPath;
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "metric manifests require unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+
+    // Untagged legacy fibers still work with untagged local manifests. Once a
+    // source coordinate is selected, however, both manifests must prove their
+    // transform into that common base before any Zarr array is opened.
+    std::ofstream(fiberPath) << R"({
+      "type":"vc3d_fiber","version":1,
+      "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+      "control_points":[[0,0,0],[2,0,0]]
+    })";
+    request.sourceCoordinate =
+        vc::core::util::validateOpenDataCoordinateIdentity({
+            "PHerc1299/20260309130042@L0",
+            "s3://vesuvius-challenge-open-data/PHerc1299/volumes/source.zarr",
+            0, 1, 7.91,
+        });
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "metric manifests require unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("fiber metric accepts embedded common-base provenance with legacy L0 fibers")
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+        "vc3d-fiber-metric-embedded-coordinate";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto fiberPath = dir / "fiber.json";
+    std::ofstream(fiberPath) << R"({
+      "type":"vc3d_fiber","version":1,
+      "line_points":[[0,0,0],[1,0,0],[2,0,0]],
+      "control_points":[[0,0,0],[2,0,0]]
+    })";
+
+    const auto predictionPath = dir / "prediction.lasagna.json";
+    const auto normalPath = dir / "normal.lasagna.json";
+    std::ofstream(predictionPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L1",
+      "vc_open_data_source_path":"s3://vesuvius-challenge-open-data/PHerc1299/volumes/source.zarr",
+      "vc_open_data_source_coordinate_level":1,
+      "vc_open_data_source_coordinate_scale_factor":2,
+      "vc_open_data_source_original_resolution":7.91,
+      "groups":{"prediction":{"zarr":"missing-prediction.zarr","scaledown":2,
+        "channels":["presence","nx","ny"]}}
+    })";
+    std::ofstream(normalPath) << R"({
+      "version":2,"source_to_base":1.0,
+      "vc_open_data_coordinate_space":"PHerc1299/20260309130042@L2",
+      "vc_open_data_source_path":"https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1299/volumes/source.zarr",
+      "vc_open_data_source_coordinate_level":2,
+      "vc_open_data_source_coordinate_scale_factor":4,
+      "vc_open_data_source_original_resolution":7.91,
+      "groups":{"normal":{"zarr":"missing-normal.zarr","scaledown":2,
+        "channels":["grad_mag","nx","ny"]}}
+    })";
+
+    vc::fiber_tracer::FiberTraceMetricRequest request;
+    request.fiberManifestLocation = predictionPath.string();
+    request.normalManifestLocation = normalPath.string();
+    request.fiberJsonPath = fiberPath;
+    request.requireCoordinateIdentity = true;
+    bool reachedArrayOpen = false;
+    try {
+        (void)vc::fiber_tracer::runFiberTraceMetric(request);
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        CHECK(message.find("provenance") == std::string::npos);
+        reachedArrayOpen = true;
+    }
+    CHECK(reachedArrayOpen);
+
+    request.requireSourceCoordinateIdentity = true;
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "selected source volume requires unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+    request.requireSourceCoordinateIdentity = false;
+
+    request.requireFiberCoordinateIdentity = true;
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains(
+            "remote fiber JSON requires unambiguous Open Data coordinate provenance"),
+        std::runtime_error);
+    request.requireFiberCoordinateIdentity = false;
+
+    request.predictionCoordinate =
+        vc::core::util::validateOpenDataCoordinateIdentity({
+            "PHerc0332/different@L1",
+            "s3://vesuvius-challenge-open-data/PHerc0332/volumes/different.zarr",
+            1, 2, 7.91,
+        });
+    CHECK_THROWS_WITH_AS(
+        vc::fiber_tracer::runFiberTraceMetric(request),
+        doctest::Contains("conflicts with the embedded manifest provenance"),
+        std::runtime_error);
+
+    std::filesystem::remove_all(dir);
 }
