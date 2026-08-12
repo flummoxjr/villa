@@ -699,7 +699,7 @@ if(VC_USE_SYSTEM_LIBBACKTRACE AND NOT WIN32)
 endif()
 # The crash handler (sole libbacktrace consumer) is Linux-only, and the
 # vendored build is autotools — skip it entirely on Windows.
-if(NOT VC_LIBBACKTRACE AND NOT WIN32)
+if(NOT VC_LIBBACKTRACE AND UNIX AND NOT APPLE)
     include(ExternalProject)
     include(ProcessorCount)
     ProcessorCount(_nproc)
