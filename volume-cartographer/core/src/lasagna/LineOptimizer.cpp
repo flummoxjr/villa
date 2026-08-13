@@ -1,5 +1,7 @@
 #include "vc/lasagna/LineOptimizer.hpp"
 
+#include "vc/lasagna/PolylineResample.hpp"
+
 #include <ceres/ceres.h>
 #include <opencv2/core.hpp>
 
@@ -1724,60 +1726,6 @@ void growNormalConstructedExtension(
         SegmentSpacingConstraint{SegmentSpacingMode::EvenStep, spanId});
 }
 
-[[nodiscard]] double polylineLength(const std::vector<cv::Vec3d>& points)
-{
-    double total = 0.0;
-    for (size_t i = 1; i < points.size(); ++i) {
-        total += length(points[i] - points[i - 1]);
-    }
-    return total;
-}
-
-[[nodiscard]] std::vector<cv::Vec3d> resamplePolylineByArcLength(
-    const std::vector<cv::Vec3d>& points,
-    double segmentLength)
-{
-    if (points.size() < 2) {
-        return points;
-    }
-
-    const double totalLength = polylineLength(points);
-    const int segments = std::max(1, static_cast<int>(std::llround(totalLength / segmentLength)));
-    std::vector<cv::Vec3d> resampled;
-    resampled.reserve(static_cast<size_t>(segments + 1));
-    if (totalLength <= kEpsilon) {
-        for (int segment = 0; segment <= segments; ++segment) {
-            const double t = static_cast<double>(segment) / static_cast<double>(segments);
-            resampled.push_back(lerp(points.front(), points.back(), t));
-        }
-        return resampled;
-    }
-
-    std::vector<double> cumulative(points.size(), 0.0);
-    for (size_t i = 1; i < points.size(); ++i) {
-        cumulative[i] = cumulative[i - 1] + length(points[i] - points[i - 1]);
-    }
-    for (int segment = 0; segment <= segments; ++segment) {
-        const double target = totalLength * static_cast<double>(segment) /
-                              static_cast<double>(segments);
-        auto upper = std::lower_bound(cumulative.begin(), cumulative.end(), target);
-        if (upper == cumulative.begin()) {
-            resampled.push_back(points.front());
-        } else if (upper == cumulative.end()) {
-            resampled.push_back(points.back());
-        } else {
-            const size_t index = static_cast<size_t>(std::distance(cumulative.begin(), upper));
-            const double a = cumulative[index - 1];
-            const double b = cumulative[index];
-            const double t = std::abs(b - a) <= kEpsilon ? 0.0 : (target - a) / (b - a);
-            resampled.push_back(lerp(points[index - 1], points[index], t));
-        }
-    }
-    resampled.front() = points.front();
-    resampled.back() = points.back();
-    return resampled;
-}
-
 [[nodiscard]] std::vector<cv::Vec3d> endpointCorrectedResampledSpan(
     const std::vector<cv::Vec3d>& points,
     const cv::Vec3d& left,
@@ -3411,10 +3359,7 @@ LineControlPointUpdateResult updateExistingLineControlPoint(
                                   lerp(leftDelta, rightDelta, t));
         }
 
-        double spanLength = 0.0;
-        for (size_t i = 0; i + 1 < provisional.size(); ++i) {
-            spanLength += length(provisional[i + 1] - provisional[i]);
-        }
+        const double spanLength = polylineLength(provisional);
         const int segments = std::max(1, static_cast<int>(std::llround(spanLength / segmentLength)));
         std::vector<cv::Vec3d> resampled;
         resampled.reserve(static_cast<size_t>(segments + 1));
@@ -3426,26 +3371,14 @@ LineControlPointUpdateResult updateExistingLineControlPoint(
             return resampled;
         }
 
-        std::vector<double> cumulative(provisional.size(), 0.0);
-        for (size_t i = 1; i < provisional.size(); ++i) {
-            cumulative[i] = cumulative[i - 1] + length(provisional[i] - provisional[i - 1]);
-        }
+        const std::vector<double> cumulative = cumulativePolylineArcLength(provisional);
         for (int segment = 0; segment <= segments; ++segment) {
             const double target = spanLength * static_cast<double>(segment) /
                                   static_cast<double>(segments);
-            auto upper = std::lower_bound(cumulative.begin(), cumulative.end(), target);
-            if (upper == cumulative.begin()) {
-                resampled.push_back(provisional.front());
-            } else if (upper == cumulative.end()) {
-                resampled.push_back(provisional.back());
-            } else {
-                const size_t index = static_cast<size_t>(std::distance(cumulative.begin(), upper));
-                const double a = cumulative[index - 1];
-                const double b = cumulative[index];
-                const double t = std::abs(b - a) <= kEpsilon ? 0.0 : (target - a) / (b - a);
-                resampled.push_back(lerp(provisional[index - 1], provisional[index], t));
-            }
+            resampled.push_back(samplePolylineAtArcLength(provisional, cumulative, target));
         }
+        // The moved control point owns both span endpoints exactly; the
+        // interior samples keep the resampler's uniform arc-length spacing.
         resampled.front() = left.volumePoint;
         resampled.back() = right.volumePoint;
         return resampled;

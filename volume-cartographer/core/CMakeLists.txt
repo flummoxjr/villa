@@ -161,6 +161,7 @@ add_library(vc_lasagna
     src/lasagna/LineSpline.cpp
     src/lasagna/Manifest.cpp
     src/lasagna/MaxflowGraph.cpp
+    src/lasagna/PolylineResample.cpp
     src/lasagna/ProjectVolumes.cpp
 )
 if(VC_ENABLE_ECL_MAXFLOW)

@@ -25,11 +25,30 @@ struct LineViewConfig {
     std::vector<cv::Vec3f> orientedPointNormals;
 };
 
+// Maps between line-point index space (one unit = one LineModel::points entry,
+// fractional "linePosition") and strip-column space (one unit = one ribbon
+// column, uniform arc length apart). indexToColumn has one entry per line
+// point, is non-decreasing, and spans exactly [0, columnCount-1]
+// (front()==0.0, back()==columnCount-1). Empty mapping == identity
+// (column == index), the pre-change behavior.
+struct LineStripColumnMapping {
+    std::vector<double> indexToColumn;
+    int columnCount = 0;
+};
+
+[[nodiscard]] double stripColumnFromLinePosition(const LineStripColumnMapping& mapping,
+                                                 double linePosition);
+[[nodiscard]] double linePositionFromStripColumn(const LineStripColumnMapping& mapping,
+                                                 double column);
+
 struct LineViewSurfaces {
     std::shared_ptr<QuadSurface> lineSurface;
     std::shared_ptr<QuadSurface> lineSideSlice;
     std::vector<std::shared_ptr<PlaneSurface>> lineZSlices;
     std::vector<cv::Vec3f> lineUpVectors;
+    // Shared by lineSurface and lineSideSlice -- both ribbons are built from
+    // the same arc-length-resampled spine.
+    LineStripColumnMapping stripColumnMapping;
 };
 
 struct LineViewFrameIssue {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vc/lasagna/LineViewBuilder.hpp"
+
 #include <opencv2/core/types.hpp>
 
 #include <QPoint>
@@ -133,7 +135,22 @@ struct GeneratedOverlay {
     bool emphasizedPointMarker = false;
     bool useSurfaceCenterLine = false;
     bool currentLineMarkerAsCross = false;
+    // Strip overlays only: line-point index <-> ribbon column. Empty means the
+    // identity mapping (and is what cross-slice overlays leave it as).
+    vc::lasagna::LineStripColumnMapping stripColumnMapping;
 };
+
+// Largest linePosition the strip overlay may draw: the mapping's line-point
+// count when one is present, otherwise the column count (identity mapping).
+inline double generatedStripMaxLinePosition(
+    const vc::lasagna::LineStripColumnMapping& mapping,
+    int cols)
+{
+    if (mapping.indexToColumn.empty()) {
+        return static_cast<double>(cols - 1);
+    }
+    return static_cast<double>(mapping.indexToColumn.size() - 1);
+}
 
 struct GeneratedSpanAlignmentMetric {
     enum class Kind {
@@ -197,6 +214,8 @@ struct GeneratedViews {
     std::vector<GeneratedOverlay::BranchLinkMarker> branchLinks;
     std::vector<GeneratedOverlay::FiberIntersectionMarker> fiberIntersections;
     std::vector<GeneratedSpanAlignmentMetric> spanAlignmentMetrics;
+    // Shared by lineSurface and lineSideSlice; linePoints stays index space.
+    vc::lasagna::LineStripColumnMapping stripColumnMapping;
 };
 
 inline void replaceGeneratedBranchOverlayData(
@@ -1244,6 +1263,7 @@ inline GeneratedOverlay makeGeneratedStripOverlay(
     overlay.controlPoints = views.controlPoints;
     overlay.predSnapPoints = views.predSnapPoints;
     overlay.markerLinePositions = markerLinePositions;
+    overlay.stripColumnMapping = views.stripColumnMapping;
     return overlay;
 }
 
@@ -1257,6 +1277,7 @@ inline GeneratedOverlay makeGeneratedStaticStripOverlay(const GeneratedViews& vi
     overlay.useSurfaceCenterLine = true;
     overlay.controlPoints = views.controlPoints;
     overlay.predSnapPoints = views.predSnapPoints;
+    overlay.stripColumnMapping = views.stripColumnMapping;
     return overlay;
 }
 
@@ -1269,6 +1290,7 @@ inline GeneratedOverlay makeGeneratedDynamicStripOverlay(
     overlay.useSurfaceCenterLine = true;
     overlay.currentLinePosition = currentLinePosition;
     overlay.markerLinePositions = markerLinePositions;
+    overlay.stripColumnMapping = views.stripColumnMapping;
     return overlay;
 }
 
@@ -1351,7 +1373,12 @@ struct GeneratedControlPointContextMenuOptions {
     std::vector<GeneratedOverlay::ControlPointMarker> controlPoints;
     std::vector<GeneratedOverlay::FiberIntersectionMarker> fiberIntersections;
     size_t linePointCount = 0;
+    // Dense line points; strip hit tests compare markers against these to
+    // decide on-centerline (strip columns are arc-length spaced, so the
+    // grid is no longer sampled at line positions).
+    std::vector<cv::Vec3f> linePoints;
     double linePosition = std::numeric_limits<double>::quiet_NaN();
+    vc::lasagna::LineStripColumnMapping stripColumnMapping;
     bool stripViewer = false;
     bool linkWithCandidateEnabled = false;
     QString linkWithCandidateLabel;
@@ -1381,8 +1408,10 @@ struct GeneratedControlPointContextMenuOptions {
 
 QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                           QuadSurface* surface,
+                                          const vc::lasagna::LineStripColumnMapping& mapping,
                                           double linePosition);
 double generatedLinePositionFromStripScene(CChunkedVolumeViewer* viewer,
+                                           const vc::lasagna::LineStripColumnMapping& mapping,
                                            const QPointF& scenePoint);
 std::optional<float> generatedCrossSliceControlPointDistanceThreshold(CChunkedVolumeViewer* viewer);
 GeneratedOverlay makeGeneratedCrossSliceOverlayForPlane(const GeneratedViews& views,

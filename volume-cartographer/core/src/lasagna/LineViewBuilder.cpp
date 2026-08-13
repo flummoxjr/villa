@@ -2,6 +2,7 @@
 
 #include "vc/core/util/PlaneSurface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/lasagna/PolylineResample.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -604,6 +605,15 @@ bool usableOrientationHints(const std::vector<cv::Vec3f>& hints, size_t sampleCo
     return false;
 }
 
+void flipFrameSigns(std::vector<LineFrame>& frames)
+{
+    for (auto& frame : frames) {
+        // Negating both keeps side == meshNormal x tangent.
+        frame.meshNormal *= -1.0;
+        frame.side *= -1.0;
+    }
+}
+
 struct LineViewFrameData {
     std::vector<SegmentNormalSample> samples;
     std::vector<cv::Vec3d> normals;
@@ -639,11 +649,7 @@ LineViewFrameData buildControlFrameData(const LineModel& line,
             meshNormals.push_back(frame.meshNormal);
         }
         if (orientationAgreementScore(orientedPointNormals, meshNormals) < 0.0) {
-            for (auto& frame : data.frames) {
-                // Negating both keeps side == meshNormal x tangent.
-                frame.meshNormal *= -1.0;
-                frame.side *= -1.0;
-            }
+            flipFrameSigns(data.frames);
         }
         if (orientationAgreementScore(orientedPointNormals, data.transportedUpVectors) < 0.0) {
             for (auto& up : data.transportedUpVectors) {
@@ -655,6 +661,149 @@ LineViewFrameData buildControlFrameData(const LineModel& line,
     data.tangents.reserve(data.samples.size());
     for (size_t row = 0; row < data.samples.size(); ++row) {
         data.tangents.push_back(tangentAt(data.samples, row));
+    }
+    return data;
+}
+
+// Nearest original sample to `target` along the polyline: the segment's left
+// neighbour below the midpoint, the right one at or above it. Sampled normals
+// carry a `valid` flag and a reason string, so they are picked rather than
+// interpolated.
+size_t nearestSampleIndexByArcLength(const std::vector<double>& cumulative, double target)
+{
+    if (cumulative.empty()) {
+        return 0;
+    }
+    auto upper = std::lower_bound(cumulative.begin(), cumulative.end(), target);
+    if (upper == cumulative.begin()) {
+        return 0;
+    }
+    if (upper == cumulative.end()) {
+        return cumulative.size() - 1;
+    }
+    const size_t index = static_cast<size_t>(std::distance(cumulative.begin(), upper));
+    const double a = cumulative[index - 1];
+    const double b = cumulative[index];
+    const double t = std::abs(b - a) <= kEpsilon ? 0.0 : (target - a) / (b - a);
+    return t < 0.5 ? index - 1 : index;
+}
+
+struct ResampledSpine {
+    std::vector<SegmentNormalSample> samples;
+    LineStripColumnMapping mapping;
+};
+
+ResampledSpine identitySpine(const std::vector<SegmentNormalSample>& samples)
+{
+    ResampledSpine spine;
+    spine.samples = samples;
+    spine.mapping.indexToColumn.resize(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) {
+        spine.mapping.indexToColumn[i] = static_cast<double>(i);
+    }
+    spine.mapping.columnCount = static_cast<int>(samples.size());
+    return spine;
+}
+
+// Dense line-point spacing varies by span interpolation mode, so one ribbon
+// column per line point makes strip x physically non-uniform. Resample the
+// spine at the median step so every column is the same arc length wide, and
+// publish the index<->column mapping the overlays need.
+ResampledSpine resampleSpineByArcLength(const std::vector<SegmentNormalSample>& samples)
+{
+    if (samples.size() < 2) {
+        return identitySpine(samples);
+    }
+
+    const double step = typicalStepSize(samples);
+    if (!(step > kEpsilon)) {
+        return identitySpine(samples);
+    }
+
+    std::vector<cv::Vec3d> positions;
+    positions.reserve(samples.size());
+    for (const auto& sample : samples) {
+        positions.push_back(sample.position);
+    }
+    const std::vector<double> cumulative = cumulativePolylineArcLength(positions);
+    const double total = cumulative.back();
+    if (!std::isfinite(total) || total <= kEpsilon) {
+        return identitySpine(samples);
+    }
+
+    const int segments = std::max(1, static_cast<int>(std::llround(total / step)));
+    const int columnCount = segments + 1;
+
+    ResampledSpine spine;
+    spine.mapping.columnCount = columnCount;
+    spine.samples.reserve(static_cast<size_t>(columnCount));
+    for (int column = 0; column < columnCount; ++column) {
+        const double target = total * static_cast<double>(column) /
+                              static_cast<double>(segments);
+        SegmentNormalSample sample;
+        sample.position = samplePolylineAtArcLength(positions, cumulative, target);
+        sample.sampledNormal =
+            samples[nearestSampleIndexByArcLength(cumulative, target)].sampledNormal;
+        spine.samples.push_back(std::move(sample));
+    }
+    spine.samples.front().position = samples.front().position;
+    spine.samples.back().position = samples.back().position;
+
+    // The effective column pitch is total/segments, not `step`, so scaling the
+    // cumulative arc length by segments/total is endpoint-exact by construction
+    // (cumulative/step would miss columnCount-1 at the last index).
+    const double maxColumn = static_cast<double>(columnCount - 1);
+    spine.mapping.indexToColumn.resize(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double column = cumulative[i] * static_cast<double>(segments) / total;
+        spine.mapping.indexToColumn[i] = clamped(column, 0.0, maxColumn);
+    }
+    for (size_t i = 1; i < spine.mapping.indexToColumn.size(); ++i) {
+        spine.mapping.indexToColumn[i] = std::max(spine.mapping.indexToColumn[i],
+                                                  spine.mapping.indexToColumn[i - 1]);
+    }
+    spine.mapping.indexToColumn.front() = 0.0;
+    spine.mapping.indexToColumn.back() = maxColumn;
+    return spine;
+}
+
+struct LineRibbonFrameData {
+    std::vector<SegmentNormalSample> samples;
+    std::vector<LineFrame> frames;
+    LineStripColumnMapping mapping;
+};
+
+LineRibbonFrameData buildRibbonFrameData(const std::vector<SegmentNormalSample>& originalSamples,
+                                         const std::vector<cv::Vec3f>& orientedPointNormals)
+{
+    ResampledSpine spine = resampleSpineByArcLength(originalSamples);
+    LineRibbonFrameData data;
+    data.samples = std::move(spine.samples);
+    data.mapping = std::move(spine.mapping);
+    if (data.samples.empty()) {
+        return data;
+    }
+
+    data.frames = buildFrames(data.samples, resolvedNormals(data.samples));
+
+    // Same whole-line sign vote as the control frames, but the hints are per
+    // line point while these frames are per column, so each hint votes against
+    // the frame of the column it maps to.
+    if (usableOrientationHints(orientedPointNormals, originalSamples.size())) {
+        const int lastFrame = static_cast<int>(data.frames.size()) - 1;
+        std::vector<cv::Vec3d> meshNormals;
+        meshNormals.reserve(orientedPointNormals.size());
+        for (size_t i = 0; i < orientedPointNormals.size(); ++i) {
+            const double column =
+                stripColumnFromLinePosition(data.mapping, static_cast<double>(i));
+            const int frameIndex = static_cast<int>(
+                clamped(static_cast<double>(std::lround(column)), 0.0,
+                        static_cast<double>(std::max(0, lastFrame))));
+            meshNormals.push_back(data.frames[static_cast<size_t>(frameIndex)].meshNormal);
+        }
+        if (orientationAgreementScore(orientedPointNormals, meshNormals) < 0.0) {
+            flipFrameSigns(data.frames);
+        }
     }
     return data;
 }
@@ -681,14 +830,61 @@ cv::Vec3d pointTangent(const LineModel& line, size_t index)
 
 } // namespace
 
+double stripColumnFromLinePosition(const LineStripColumnMapping& mapping, double linePosition)
+{
+    if (std::isnan(linePosition) || mapping.indexToColumn.empty()) {
+        return linePosition;
+    }
+    const double maxIndex = static_cast<double>(mapping.indexToColumn.size() - 1);
+    const double position = clamped(linePosition, 0.0, maxIndex);
+    const size_t lower = static_cast<size_t>(std::floor(position));
+    if (lower + 1 >= mapping.indexToColumn.size()) {
+        return mapping.indexToColumn.back();
+    }
+    const double t = position - static_cast<double>(lower);
+    return mapping.indexToColumn[lower] * (1.0 - t) + mapping.indexToColumn[lower + 1] * t;
+}
+
+double linePositionFromStripColumn(const LineStripColumnMapping& mapping, double column)
+{
+    if (std::isnan(column) || mapping.indexToColumn.empty() || mapping.columnCount <= 0) {
+        return column;
+    }
+    const auto& columns = mapping.indexToColumn;
+    const double target = clamped(column, 0.0, static_cast<double>(mapping.columnCount - 1));
+    // lower_bound (not upper_bound) so a column shared by several coincident
+    // line points resolves to the first index of that flat run.
+    auto upper = std::lower_bound(columns.begin(), columns.end(), target);
+    if (upper == columns.end()) {
+        return static_cast<double>(columns.size() - 1);
+    }
+    const size_t index = static_cast<size_t>(std::distance(columns.begin(), upper));
+    if (index == 0) {
+        return 0.0;
+    }
+    const double a = columns[index - 1];
+    const double b = columns[index];
+    if (!(b > a)) {
+        return static_cast<double>(index - 1);
+    }
+    return static_cast<double>(index - 1) + clamped((target - a) / (b - a), 0.0, 1.0);
+}
+
 LineViewSurfaces buildLineViewSurfaces(const LineModel& line, const LineViewConfig& config)
 {
     const auto frameData = buildControlFrameData(line, config.orientedPointNormals);
-    const auto& samples = frameData.samples;
-    const auto& frames = frameData.frames;
-    if (samples.empty()) {
+    if (frameData.samples.empty()) {
         throw std::invalid_argument("Cannot build line annotation views for an empty LineModel");
     }
+
+    // Pass B: ribbons follow an arc-length-uniform resampling of the spine, so
+    // strip columns are physically equidistant regardless of how densely each
+    // span was interpolated. Pass A above still owns the display ups and the
+    // per-line-point cut planes, which stay in line-point index space.
+    const auto ribbonData = buildRibbonFrameData(frameData.samples,
+                                                 config.orientedPointNormals);
+    const auto& samples = ribbonData.samples;
+    const auto& frames = ribbonData.frames;
 
     const double surfaceHalfWidth = resolvedHalfExtent(config.surfaceHalfWidth,
                                                        samples,
@@ -698,6 +894,7 @@ LineViewSurfaces buildLineViewSurfaces(const LineModel& line, const LineViewConf
                                                         config.crossSamples);
 
     LineViewSurfaces surfaces;
+    surfaces.stripColumnMapping = ribbonData.mapping;
     surfaces.lineSurface = buildRibbon(samples,
                                        crossOffsets(surfaceHalfWidth, config.crossSamples),
                                        frames,

@@ -1346,6 +1346,56 @@ TEST_CASE("line annotation generated strip static and dynamic overlays split own
     CHECK(dynamicOverlay.currentLinePosition == doctest::Approx(1.0));
 }
 
+TEST_CASE("strip overlay factories carry the strip column mapping")
+{
+    vc3d::line_annotation::GeneratedViews views;
+    views.linePoints = {
+        {0.0f, 0.0f, 0.0f},
+        {4.0f, 0.0f, 0.0f},
+        {36.0f, 0.0f, 0.0f},
+    };
+    views.stripColumnMapping.indexToColumn = {0.0, 1.0, 9.0};
+    views.stripColumnMapping.columnCount = 10;
+
+    const auto strip =
+        vc3d::line_annotation::makeGeneratedStripOverlay(views, 1.0, {0.0, 2.0});
+    const auto staticStrip = vc3d::line_annotation::makeGeneratedStaticStripOverlay(views);
+    const auto dynamicStrip =
+        vc3d::line_annotation::makeGeneratedDynamicStripOverlay(views, 1.0, {0.0, 2.0});
+
+    for (const auto* overlay : {&strip, &staticStrip, &dynamicStrip}) {
+        CHECK(overlay->stripColumnMapping.columnCount == 10);
+        REQUIRE(overlay->stripColumnMapping.indexToColumn.size() == 3);
+        CHECK(overlay->stripColumnMapping.indexToColumn[2] == doctest::Approx(9.0));
+    }
+
+    // Cross-slice overlays never consult the mapping and leave it empty.
+    const auto cross = vc3d::line_annotation::makeGeneratedCrossSliceOverlay(
+        views, 1.0, false, std::nullopt, {});
+    CHECK(cross.stripColumnMapping.indexToColumn.empty());
+    CHECK(cross.stripColumnMapping.columnCount == 0);
+}
+
+TEST_CASE("strip column mapping helpers are the identity for an empty mapping")
+{
+    const vc::lasagna::LineStripColumnMapping empty;
+    CHECK(vc::lasagna::stripColumnFromLinePosition(empty, 2.75) == doctest::Approx(2.75));
+    CHECK(vc::lasagna::linePositionFromStripColumn(empty, 2.75) == doctest::Approx(2.75));
+
+    // Guard bound: the column count stands in for the line-point count only
+    // while the mapping is empty (identity), otherwise the mapping decides.
+    CHECK(vc3d::line_annotation::generatedStripMaxLinePosition(empty, 12) ==
+          doctest::Approx(11.0));
+
+    vc::lasagna::LineStripColumnMapping mapping;
+    mapping.indexToColumn = {0.0, 1.0, 9.0};
+    mapping.columnCount = 10;
+    CHECK(vc3d::line_annotation::generatedStripMaxLinePosition(mapping, 10) ==
+          doctest::Approx(2.0));
+    CHECK(vc::lasagna::stripColumnFromLinePosition(mapping, 1.5) == doctest::Approx(5.0));
+    CHECK(vc::lasagna::linePositionFromStripColumn(mapping, 5.0) == doctest::Approx(1.5));
+}
+
 TEST_CASE("line annotation cross-slice overlay does not carry side-strip intersection markers")
 {
     vc3d::line_annotation::GeneratedViews views;

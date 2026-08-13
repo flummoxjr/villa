@@ -145,8 +145,10 @@ CChunkedVolumeViewer::CameraState generatedPaneCamera(CChunkedVolumeViewer* view
     return camera;
 }
 
-std::optional<cv::Vec2f> generatedStripSurfaceCenter(CChunkedVolumeViewer* viewer,
-                                                     double linePosition)
+std::optional<cv::Vec2f> generatedStripSurfaceCenter(
+    CChunkedVolumeViewer* viewer,
+    const vc::lasagna::LineStripColumnMapping& mapping,
+    double linePosition)
 {
     auto* quad = viewer ? dynamic_cast<QuadSurface*>(viewer->currentSurface()) : nullptr;
     if (!quad || !std::isfinite(linePosition)) {
@@ -160,7 +162,8 @@ std::optional<cv::Vec2f> generatedStripSurfaceCenter(CChunkedVolumeViewer* viewe
     if (scale[0] == 0.0f || scale[1] == 0.0f) {
         return std::nullopt;
     }
-    const float surfaceX = (static_cast<float>(linePosition) -
+    const double column = vc::lasagna::stripColumnFromLinePosition(mapping, linePosition);
+    const float surfaceX = (static_cast<float>(column) -
                             static_cast<float>(points->cols) / 2.0f) / scale[0];
     const float centerRow = static_cast<float>(points->rows / 2);
     const float surfaceY = (centerRow - static_cast<float>(points->rows) / 2.0f) / scale[1];
@@ -169,6 +172,7 @@ std::optional<cv::Vec2f> generatedStripSurfaceCenter(CChunkedVolumeViewer* viewe
 
 std::optional<float> generatedStripScaleForLinePositionRange(
     CChunkedVolumeViewer* viewer,
+    const vc::lasagna::LineStripColumnMapping& mapping,
     const std::optional<std::pair<double, double>>& range)
 {
     if (!range) {
@@ -179,11 +183,15 @@ std::optional<float> generatedStripScaleForLinePositionRange(
         return std::nullopt;
     }
     const cv::Vec2f scale = quad->scale();
-    const double lineSpan = std::abs(range->second - range->first);
-    if (!std::isfinite(lineSpan) || lineSpan <= 1.0e-6 || scale[0] == 0.0f) {
+    // The range is in line positions but the strip is drawn in columns, so the
+    // span has to be measured after the mapping.
+    const double columnSpan =
+        std::abs(vc::lasagna::stripColumnFromLinePosition(mapping, range->second) -
+                 vc::lasagna::stripColumnFromLinePosition(mapping, range->first));
+    if (!std::isfinite(columnSpan) || columnSpan <= 1.0e-6 || scale[0] == 0.0f) {
         return std::nullopt;
     }
-    const double surfaceSpan = lineSpan / std::abs(static_cast<double>(scale[0]));
+    const double surfaceSpan = columnSpan / std::abs(static_cast<double>(scale[0]));
     if (!std::isfinite(surfaceSpan) || surfaceSpan <= 1.0e-6) {
         return std::nullopt;
     }
@@ -2010,13 +2018,14 @@ bool LineAnnotationDialog::setGeneratedLineViews(
             ? stripCameras[stripIndex]
             : generatedPaneCamera(viewer, camera);
         if (!haveStripCamera) {
-            if (const auto center =
-                    generatedStripSurfaceCenter(viewer, _currentLinePosition)) {
+            if (const auto center = generatedStripSurfaceCenter(
+                    viewer, views.stripColumnMapping, _currentLinePosition)) {
                 stripCamera.surfacePtrX = (*center)[0];
                 stripCamera.surfacePtrY = (*center)[1];
             }
             if (const auto focusedScale = generatedStripScaleForLinePositionRange(
                     viewer,
+                    views.stripColumnMapping,
                     views.initialStripLinePositionRange)) {
                 stripCamera.scale = *focusedScale;
             }
@@ -2190,7 +2199,9 @@ LineAnnotationDialog::showGeneratedControlPointContextMenu(
         }
     }
     options.linePointCount = _generatedViews.linePoints.size();
+    options.linePoints = _generatedViews.linePoints;
     options.linePosition = linePosition;
+    options.stripColumnMapping = _generatedViews.stripColumnMapping;
     options.stripViewer = stripViewer;
     options.linkWithCandidateEnabled = linkCandidateState.enabled;
     options.linkWithCandidateLabel = linkCandidateState.label;
@@ -2320,7 +2331,10 @@ double LineAnnotationDialog::linePositionFromStripScene(CChunkedVolumeViewer* vi
     if (!viewer || !_hasGeneratedViews) {
         return std::numeric_limits<double>::quiet_NaN();
     }
-    return vc3d::line_annotation::generatedLinePositionFromStripScene(viewer, scenePoint);
+    // The LIVE mapping on purpose: this reads the surface the viewer currently
+    // renders, which during an overlay swap is already the new one.
+    return vc3d::line_annotation::generatedLinePositionFromStripScene(
+        viewer, _generatedViews.stripColumnMapping, scenePoint);
 }
 
 void LineAnnotationDialog::requestCurrentLinePosition(double position)
@@ -2756,7 +2770,8 @@ void LineAnnotationDialog::centerStripsOnLinePosition(double linePosition, bool 
         if (!stripViewer) {
             continue;
         }
-        if (const auto center = generatedStripSurfaceCenter(stripViewer, linePosition)) {
+        if (const auto center = generatedStripSurfaceCenter(
+                stripViewer, _generatedViews.stripColumnMapping, linePosition)) {
             CChunkedVolumeViewer::CameraState camera = stripViewer->cameraState();
             camera.surfacePtrX = (*center)[0];
             if (includeVertical) {
@@ -3498,9 +3513,8 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
         entry->currentLine->setPen(currentPen);
 
         const QPointF currentScenePoint =
-            vc3d::line_annotation::generatedStripLinePositionToScene(viewer,
-                                                                      quad,
-                                                                      stripPosition);
+            vc3d::line_annotation::generatedStripLinePositionToScene(
+                viewer, quad, stripViews.stripColumnMapping, stripPosition);
         auto* view = viewer->graphicsView();
         auto* viewport = view ? view->viewport() : nullptr;
         if (std::isfinite(currentScenePoint.x()) &&
@@ -3564,11 +3578,13 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
                     vc3d::line_annotation::generatedStripLinePositionToScene(
                         viewer,
                         quad,
+                        stripViews.stripColumnMapping,
                         metric.firstControlLinePosition);
                 const QPointF secondScenePoint =
                     vc3d::line_annotation::generatedStripLinePositionToScene(
                         viewer,
                         quad,
+                        stripViews.stripColumnMapping,
                         metric.secondControlLinePosition);
                 if (!std::isfinite(firstScenePoint.x()) ||
                     !std::isfinite(secondScenePoint.x())) {
@@ -4308,7 +4324,9 @@ QPointF LineAnnotationDialog::stripLinePositionToScene(CChunkedVolumeViewer* vie
     if (scale[0] == 0.0f || scale[1] == 0.0f) {
         return {};
     }
-    const float surfaceX = (static_cast<float>(linePosition) -
+    const double column = vc::lasagna::stripColumnFromLinePosition(
+        _generatedViews.stripColumnMapping, linePosition);
+    const float surfaceX = (static_cast<float>(column) -
                             static_cast<float>(points->cols) / 2.0f) / scale[0];
     const float centerRow = static_cast<float>(points->rows / 2);
     const float surfaceY = (centerRow - static_cast<float>(points->rows) / 2.0f) / scale[1];
@@ -4637,7 +4655,8 @@ void LineAnnotationDialog::snapPanesToOverviewCursor()
         if (!stripViewer) {
             continue;
         }
-        if (const auto center = generatedStripSurfaceCenter(stripViewer, *position)) {
+        if (const auto center = generatedStripSurfaceCenter(
+                stripViewer, _generatedViews.stripColumnMapping, *position)) {
             CChunkedVolumeViewer::CameraState camera = stripViewer->cameraState();
             camera.surfacePtrX = (*center)[0];
             camera.surfacePtrY = (*center)[1];

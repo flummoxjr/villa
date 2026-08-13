@@ -232,6 +232,12 @@ struct LineAnnotationController::IntersectionInspectionSession {
         bool strip = false;
         bool follow = false;
         double linePosition = 0.0;
+        // Strip contexts only; empty elsewhere (identity mapping).
+        vc::lasagna::LineStripColumnMapping stripColumnMapping;
+        // Strip contexts only; the dense line that parameterizes the strip
+        // surface (the index space stripColumnMapping maps from). Hit tests
+        // compare markers against it to decide on-centerline.
+        std::vector<cv::Vec3f> linePoints;
     };
 
     QPointer<QMdiArea> targetArea;
@@ -1198,8 +1204,10 @@ cv::Vec3f interpolatedUpAtLinePosition(const std::vector<cv::Vec3f>& upVectors,
     return finiteDirection(up) ? toVec3f(up) : cv::Vec3f{0.0f, 1.0f, 0.0f};
 }
 
-std::optional<cv::Vec2f> stripLinePositionToSurfacePoint(QuadSurface* surface,
-                                                         double linePosition)
+std::optional<cv::Vec2f> stripLinePositionToSurfacePoint(
+    QuadSurface* surface,
+    const vc::lasagna::LineStripColumnMapping& mapping,
+    double linePosition)
 {
     if (!surface || !std::isfinite(linePosition)) {
         return std::nullopt;
@@ -1212,7 +1220,8 @@ std::optional<cv::Vec2f> stripLinePositionToSurfacePoint(QuadSurface* surface,
     if (scale[0] == 0.0f || scale[1] == 0.0f) {
         return std::nullopt;
     }
-    const float surfaceX = (static_cast<float>(linePosition) -
+    const double column = vc::lasagna::stripColumnFromLinePosition(mapping, linePosition);
+    const float surfaceX = (static_cast<float>(column) -
                             static_cast<float>(points->cols) / 2.0f) / scale[0];
     const float centerRow = static_cast<float>(points->rows / 2);
     const float surfaceY = (centerRow - static_cast<float>(points->rows) / 2.0f) / scale[1];
@@ -1221,6 +1230,7 @@ std::optional<cv::Vec2f> stripLinePositionToSurfacePoint(QuadSurface* surface,
 
 void frameStripLineSpan(CChunkedVolumeViewer* viewer,
                         QuadSurface* surface,
+                        const vc::lasagna::LineStripColumnMapping& mapping,
                         double firstLinePosition,
                         double secondLinePosition)
 {
@@ -1229,8 +1239,8 @@ void frameStripLineSpan(CChunkedVolumeViewer* viewer,
         !std::isfinite(secondLinePosition)) {
         return;
     }
-    const auto first = stripLinePositionToSurfacePoint(surface, firstLinePosition);
-    const auto second = stripLinePositionToSurfacePoint(surface, secondLinePosition);
+    const auto first = stripLinePositionToSurfacePoint(surface, mapping, firstLinePosition);
+    const auto second = stripLinePositionToSurfacePoint(surface, mapping, secondLinePosition);
     if (!first || !second) {
         return;
     }
@@ -4724,6 +4734,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
             if (auto* quad = dynamic_cast<QuadSurface*>(chunkedViewer->currentSurface())) {
                 frameStripLineSpan(chunkedViewer,
                                    quad,
+                                   side.lineViews.stripColumnMapping,
                                    side.triplet.previousLinePosition,
                                    side.triplet.nextLinePosition);
             }
@@ -4735,10 +4746,14 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                         true,
                         false,
                         side.focusLinePosition,
+                        side.lineViews.stripColumnMapping,
+                        generatedLinePoints(side.fiber->linePoints),
                     };
             }
             const std::vector<cv::Vec3d> linePoints = side.fiber->linePoints;
             const std::vector<cv::Vec3f> lineUpVectors = side.lineViews.lineUpVectors;
+            const vc::lasagna::LineStripColumnMapping stripColumnMapping =
+                side.lineViews.stripColumnMapping;
             const auto session = side.editSession;
             const double focus = side.focusLinePosition;
             const std::vector<double> markerLinePositions{
@@ -4752,6 +4767,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                  key = side.stripSurfaceName,
                  linePoints,
                  lineUpVectors,
+                 stripColumnMapping,
                  session,
                  focus,
                  markerLinePositions]() {
@@ -4761,6 +4777,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                     vc3d::line_annotation::GeneratedViews views;
                     views.linePoints = generatedLinePoints(linePoints);
                     views.lineUpVectors = lineUpVectors;
+                    views.stripColumnMapping = stripColumnMapping;
                     views.controlPoints = controlMarkersForSession(*session);
                     views.branchLinePoints = generatedBranchLinePointsForSession(*session);
                     views.branchLinks = generatedBranchLinkMarkers(session->branches);
@@ -4782,6 +4799,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                     this,
                     [this,
                      chunkedViewer,
+                     stripColumnMapping,
                      sourceSideFlag = side.sourceSide](cv::Vec3f,
                                                        Qt::MouseButtons,
                                                        Qt::KeyboardModifiers,
@@ -4798,6 +4816,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                         const double linePosition =
                             vc3d::line_annotation::generatedLinePositionFromStripScene(
                                 chunkedViewer,
+                                stripColumnMapping,
                                 scenePoint);
                         if (std::isfinite(linePosition)) {
                             (void)updateIntersectionFollowSlice(
@@ -4811,6 +4830,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                     this,
                     [this,
                      surfaceName = side.stripSurfaceName,
+                     stripColumnMapping,
                      sourceSideFlag = side.sourceSide](
                         cv::Vec3f volumePoint,
                         cv::Vec3f,
@@ -4823,6 +4843,7 @@ bool LineAnnotationController::rebuildIntersectionInspection(QString* errorMessa
                         const double linePosition =
                             vc3d::line_annotation::generatedLinePositionFromStripScene(
                                 qobject_cast<CChunkedVolumeViewer*>(sender()),
+                                stripColumnMapping,
                                 scenePoint);
                         if (!std::isfinite(linePosition)) {
                             return;
@@ -5376,6 +5397,7 @@ bool LineAnnotationController::showGeneratedControlPointContextMenu(CChunkedVolu
         if (context.strip) {
             linePosition = vc3d::line_annotation::generatedLinePositionFromStripScene(
                 viewer,
+                context.stripColumnMapping,
                 scenePoint);
         } else if (context.follow) {
             const auto& follow = context.sourceSide
@@ -5396,6 +5418,8 @@ bool LineAnnotationController::showGeneratedControlPointContextMenu(CChunkedVolu
             ? pane->session->controlPoints.size()
             : pane->session->optimizedLine.points.size();
         options.linePosition = linePosition;
+        options.stripColumnMapping = context.stripColumnMapping;
+        options.linePoints = context.linePoints;
         options.stripViewer = context.strip;
         const auto candidateState = linkCandidateMenuState(*pane->session);
         options.linkWithCandidateEnabled = candidateState.enabled;
@@ -9602,6 +9626,7 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     generatedViews.lineSideSlice = views.lineSideSlice;
     generatedViews.linePoints = std::move(linePoints);
     generatedViews.lineUpVectors = views.lineUpVectors;
+    generatedViews.stripColumnMapping = views.stripColumnMapping;
     generatedViews.lineNormals = std::move(orientedNormals);
     generatedViews.branchLinePoints = generatedBranchLinePointsForSession(session);
     generatedViews.branchLinks = generatedBranchLinkMarkers(session.branches);

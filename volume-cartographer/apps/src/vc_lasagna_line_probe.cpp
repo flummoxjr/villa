@@ -1409,15 +1409,23 @@ void writeReinitDebugObjOutput(
                            outputDir / "continuation_candidates.obj");
 }
 
-int scaledControlColumn(int sourceIndex, int renderScale, int cols)
+// sourceIndex is a line-point index; the strip is drawn in ribbon columns, so
+// it goes through the builder's mapping before the render-scale expansion.
+int scaledControlColumn(const vc::lasagna::LineStripColumnMapping& mapping,
+                        int sourceIndex,
+                        int renderScale,
+                        int cols)
 {
-    const double scaled = (static_cast<double>(sourceIndex) + 0.5) *
+    const double column = vc::lasagna::stripColumnFromLinePosition(
+        mapping, static_cast<double>(sourceIndex));
+    const double scaled = (column + 0.5) *
                           static_cast<double>(std::max(1, renderScale)) -
                           0.5;
     return std::clamp(static_cast<int>(std::lround(scaled)), 0, std::max(0, cols - 1));
 }
 
 cv::Mat makeStripOverlay(const cv::Mat& grayscale,
+                         const vc::lasagna::LineStripColumnMapping& mapping,
                          const std::vector<int>& fixedIndices,
                          int renderScale)
 {
@@ -1442,7 +1450,7 @@ cv::Mat makeStripOverlay(const cv::Mat& grayscale,
         if (index < 0) {
             continue;
         }
-        const int col = scaledControlColumn(index, renderScale, overlay.cols);
+        const int col = scaledControlColumn(mapping, index, renderScale, overlay.cols);
         cv::line(overlay,
                  cv::Point(col, 0),
                  cv::Point(col, std::max(0, overlay.rows - 1)),
@@ -1462,6 +1470,7 @@ cv::Mat makeStripOverlay(const cv::Mat& grayscale,
 struct RenderedStrips {
     cv::Mat lineSurface;
     cv::Mat lineSideSlice;
+    vc::lasagna::LineStripColumnMapping stripColumnMapping;
 };
 
 RenderedStrips renderLineViewStrips(const vc::lasagna::LineModel& line,
@@ -1476,6 +1485,7 @@ RenderedStrips renderLineViewStrips(const vc::lasagna::LineModel& line,
     return {
         renderSurfaceTexture(*surfaces.lineSurface, textureVolume, textureLevel, renderScale),
         renderSurfaceTexture(*surfaces.lineSideSlice, textureVolume, textureLevel, renderScale),
+        surfaces.stripColumnMapping,
     };
 }
 
@@ -1490,10 +1500,16 @@ void writeStripImages(const vc::lasagna::LineModel& line,
     const RenderedStrips strips = renderLineViewStrips(line, textureVolume, textureLevel, renderScale);
     writeTif(outputDir / "line_surface.tif", strips.lineSurface);
     writeTif(outputDir / "line_surface_overlay.tif",
-             makeStripOverlay(strips.lineSurface, fixedIndices, renderScale));
+             makeStripOverlay(strips.lineSurface,
+                              strips.stripColumnMapping,
+                              fixedIndices,
+                              renderScale));
     writeTif(outputDir / "side_slice.tif", strips.lineSideSlice);
     writeTif(outputDir / "side_slice_overlay.tif",
-             makeStripOverlay(strips.lineSideSlice, fixedIndices, renderScale));
+             makeStripOverlay(strips.lineSideSlice,
+                              strips.stripColumnMapping,
+                              fixedIndices,
+                              renderScale));
 }
 
 void writeLineViewObjOutput(const vc::lasagna::LineModel& line,

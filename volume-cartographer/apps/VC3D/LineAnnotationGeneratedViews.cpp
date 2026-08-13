@@ -26,6 +26,8 @@ bool finiteScenePoint(const QPointF& point)
 QPointF generatedStripControlPointToScene(
     CChunkedVolumeViewer* viewer,
     QuadSurface* surface,
+    const vc::lasagna::LineStripColumnMapping& mapping,
+    const std::vector<cv::Vec3f>& linePoints,
     const GeneratedOverlay::ControlPointMarker& control)
 {
     // The strip surface is parameterized by line position, so the O(1)
@@ -37,26 +39,24 @@ QPointF generatedStripControlPointToScene(
     // genuinely off the centerline: manual/no-reoptimization edits retain
     // the clicked off-line volume position until the next optimization,
     // and their markers (and hit tests) must show the true position, not
-    // the centerline. Preconditions are re-checked here because the O(1)
-    // helper reports failure as a default (finite) QPointF, which must
-    // not shadow the fallback.
-    if (viewer && surface && std::isfinite(control.linePosition)) {
-        const auto* points = surface->rawPointsPtr();
-        const cv::Vec2f scale = surface->scale();
-        const int column = static_cast<int>(std::lround(control.linePosition));
-        if (points && !points->empty() && scale[0] != 0.0f && scale[1] != 0.0f &&
-            column >= 0 && column < points->cols) {
-            const cv::Vec3f centerlinePoint = (*points)(points->rows / 2, column);
-            constexpr float kOnCenterlineToleranceVx = 1.0e-3f;
-            const bool onCenterline = !finiteGeneratedPoint(control.point) ||
-                (finiteGeneratedPoint(centerlinePoint) &&
-                 cv::norm(control.point - centerlinePoint) <= kOnCenterlineToleranceVx);
-            if (onCenterline) {
-                const QPointF positionScene = generatedStripLinePositionToScene(
-                    viewer, surface, control.linePosition);
-                if (finiteScenePoint(positionScene)) {
-                    return positionScene;
-                }
+    // the centerline. On-centerline is decided against the dense line
+    // point itself, not the strip grid: ribbon columns sit at uniform arc
+    // length, so the nearest column can be half a pitch away from a
+    // control point that lies exactly on the line. Preconditions are
+    // re-checked here because the O(1) helper reports failure as a
+    // default (finite) QPointF, which must not shadow the fallback.
+    if (viewer && surface && std::isfinite(control.linePosition) && !linePoints.empty()) {
+        const cv::Vec3f centerlinePoint =
+            interpolatedGeneratedLinePoint(linePoints, control.linePosition);
+        constexpr float kOnCenterlineToleranceVx = 1.0e-3f;
+        const bool onCenterline = !finiteGeneratedPoint(control.point) ||
+            (finiteGeneratedPoint(centerlinePoint) &&
+             cv::norm(control.point - centerlinePoint) <= kOnCenterlineToleranceVx);
+        if (onCenterline) {
+            const QPointF positionScene = generatedStripLinePositionToScene(
+                viewer, surface, mapping, control.linePosition);
+            if (finiteScenePoint(positionScene)) {
+                return positionScene;
             }
         }
     }
@@ -66,7 +66,7 @@ QPointF generatedStripControlPointToScene(
             return pointScene;
         }
     }
-    return generatedStripLinePositionToScene(viewer, surface, control.linePosition);
+    return generatedStripLinePositionToScene(viewer, surface, mapping, control.linePosition);
 }
 
 QColor generatedCurrentLineMarkerColor(GeneratedCurrentLineMarkerState state,
@@ -87,6 +87,7 @@ QColor generatedCurrentLineMarkerColor(GeneratedCurrentLineMarkerState state,
 
 QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                           QuadSurface* surface,
+                                          const vc::lasagna::LineStripColumnMapping& mapping,
                                           double linePosition)
 {
     if (!viewer || !surface) {
@@ -100,7 +101,8 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
     if (scale[0] == 0.0f || scale[1] == 0.0f) {
         return {};
     }
-    const float surfaceX = (static_cast<float>(linePosition) -
+    const double column = vc::lasagna::stripColumnFromLinePosition(mapping, linePosition);
+    const float surfaceX = (static_cast<float>(column) -
                             static_cast<float>(points->cols) / 2.0f) / scale[0];
     const float centerRow = static_cast<float>(points->rows / 2);
     const float surfaceY = (centerRow - static_cast<float>(points->rows) / 2.0f) / scale[1];
@@ -108,6 +110,7 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
 }
 
 double generatedLinePositionFromStripScene(CChunkedVolumeViewer* viewer,
+                                           const vc::lasagna::LineStripColumnMapping& mapping,
                                            const QPointF& scenePoint)
 {
     if (!viewer) {
@@ -123,9 +126,12 @@ double generatedLinePositionFromStripScene(CChunkedVolumeViewer* viewer,
     if (scale[0] == 0.0f || !std::isfinite(surfacePoint[0])) {
         return std::numeric_limits<double>::quiet_NaN();
     }
-    const double position = static_cast<double>(surfacePoint[0] * scale[0]) +
-                            static_cast<double>(points->cols) / 2.0;
-    return std::clamp(position, 0.0, static_cast<double>(points->cols - 1));
+    const double column = static_cast<double>(surfacePoint[0] * scale[0]) +
+                          static_cast<double>(points->cols) / 2.0;
+    if (mapping.indexToColumn.empty()) {
+        return std::clamp(column, 0.0, static_cast<double>(points->cols - 1));
+    }
+    return vc::lasagna::linePositionFromStripColumn(mapping, column);
 }
 
 std::optional<float> generatedCrossSliceControlPointDistanceThreshold(CChunkedVolumeViewer* viewer)
@@ -423,20 +429,26 @@ void applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                     false,
                     lineStyle});
             }
+            const double maxLinePosition =
+                generatedStripMaxLinePosition(overlay.stripColumnMapping, points->cols);
             if (overlay.controlPoints.empty() &&
                 overlay.seedLineIndex >= 0 &&
-                overlay.seedLineIndex < points->cols) {
-                seedScene = generatedStripLinePositionToScene(viewer, quad, overlay.seedLineIndex);
+                static_cast<double>(overlay.seedLineIndex) <= maxLinePosition) {
+                seedScene = generatedStripLinePositionToScene(viewer,
+                                                              quad,
+                                                              overlay.stripColumnMapping,
+                                                              overlay.seedLineIndex);
                 hasSeedScene = finiteScenePoint(seedScene);
             }
             for (const double position : overlay.markerLinePositions) {
                 if (!std::isfinite(position) ||
                     position < 0.0 ||
-                    position > static_cast<double>(points->cols - 1) ||
+                    position > maxLinePosition ||
                     std::abs(position - overlay.currentLinePosition) < 1.0e-6) {
                     continue;
                 }
-                const QPointF markerScene = generatedStripLinePositionToScene(viewer, quad, position);
+                const QPointF markerScene = generatedStripLinePositionToScene(
+                    viewer, quad, overlay.stripColumnMapping, position);
                 if (finiteScenePoint(markerScene)) {
                     primitives.push_back(ViewerOverlayControllerBase::CirclePrimitive{
                         markerScene,
@@ -448,11 +460,11 @@ void applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
             for (const auto& control : overlay.controlPoints) {
                 if (!std::isfinite(control.linePosition) ||
                     control.linePosition < 0.0 ||
-                    control.linePosition > static_cast<double>(points->cols - 1)) {
+                    control.linePosition > maxLinePosition) {
                     continue;
                 }
-                const QPointF controlScene =
-                    generatedStripControlPointToScene(viewer, quad, control);
+                const QPointF controlScene = generatedStripControlPointToScene(
+                    viewer, quad, overlay.stripColumnMapping, overlay.linePoints, control);
                 if (finiteScenePoint(controlScene)) {
                     primitives.push_back(ViewerOverlayControllerBase::CirclePrimitive{
                         controlScene,
@@ -467,7 +479,10 @@ void applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                 }
                 const QPointF controlScene = finiteGeneratedPoint(predSnap.controlPoint)
                     ? viewer->volumeToScene(predSnap.controlPoint)
-                    : generatedStripLinePositionToScene(viewer, quad, predSnap.linePosition);
+                    : generatedStripLinePositionToScene(viewer,
+                                                        quad,
+                                                        overlay.stripColumnMapping,
+                                                        predSnap.linePosition);
                 const QPointF snapScene = viewer->volumeToScene(predSnap.snapPoint);
                 if (finiteScenePoint(controlScene) && finiteScenePoint(snapScene)) {
                     primitives.push_back(ViewerOverlayControllerBase::LineStripPrimitive{
@@ -482,8 +497,8 @@ void applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                 }
             }
             if (std::isfinite(overlay.currentLinePosition)) {
-                const QPointF markerScene =
-                    generatedStripLinePositionToScene(viewer, quad, overlay.currentLinePosition);
+                const QPointF markerScene = generatedStripLinePositionToScene(
+                    viewer, quad, overlay.stripColumnMapping, overlay.currentLinePosition);
                 if (finiteScenePoint(markerScene)) {
                     if (overlay.currentLineMarkerAsCross) {
                         constexpr qreal kCrossRadius = 5.5;
@@ -728,7 +743,11 @@ GeneratedControlPointContextResult showGeneratedControlPointContextMenu(
         QPointF controlScene;
         if (options.stripViewer) {
             auto* quad = dynamic_cast<QuadSurface*>(options.viewer->currentSurface());
-            controlScene = generatedStripControlPointToScene(options.viewer, quad, control);
+            controlScene = generatedStripControlPointToScene(options.viewer,
+                                                             quad,
+                                                             options.stripColumnMapping,
+                                                             options.linePoints,
+                                                             control);
         } else {
             controlScene = options.viewer->volumeToScene(control.point);
         }
