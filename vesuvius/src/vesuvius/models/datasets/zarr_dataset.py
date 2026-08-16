@@ -791,6 +791,7 @@ class ZarrDataset(Dataset):
         if self.is_training:
             no_spatial = getattr(self.mgr, 'no_spatial_augmentation', False)
             no_scaling = getattr(self.mgr, 'no_scaling_augmentation', False)
+            sheet_compression = (getattr(self.mgr, 'dataset_config', {}) or {}).get('sheet_compression_aug')
 
             self.transforms = create_training_transforms(
                 patch_size=self.patch_size,
@@ -798,6 +799,7 @@ class ZarrDataset(Dataset):
                 no_scaling=no_scaling,
                 skeleton_targets=skeleton_targets if skeleton_targets else None,
                 skeleton_ignore_values=skeleton_ignore_values if skeleton_ignore_values else None,
+                sheet_compression=sheet_compression,
             )
             if self._profile_augmentations:
                 self._augmentation_names = collect_augmentation_names(self.transforms)

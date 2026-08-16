@@ -19,6 +19,7 @@ from vesuvius.models.augmentation.transforms.spatial.mirroring import MirrorTran
 from vesuvius.models.augmentation.transforms.spatial.rot90 import Rot90Transform
 from vesuvius.models.augmentation.transforms.spatial.transpose import TransposeAxesTransform
 from vesuvius.models.augmentation.transforms.spatial.low_resolution import SimulateLowResolutionTransform
+from vesuvius.models.augmentation.transforms.spatial.sheet_compression import SheetCompressionTransform
 
 # Intensity transforms
 from vesuvius.models.augmentation.transforms.intensity.brightness import (
@@ -62,6 +63,7 @@ def create_training_transforms(
     allowed_rotation_axes: Optional[List[int]] = None,
     skeleton_targets: Optional[List[str]] = None,
     skeleton_ignore_values: Optional[Dict[str, int]] = None,
+    sheet_compression: Optional[Dict] = None,
 ) -> ComposeTransforms:
     """
     Create the training augmentation pipeline.
@@ -217,6 +219,24 @@ def create_training_transforms(
         #             ),
         #         ])
         #     )
+
+    # =========================================================================
+    # SHEET COMPRESSION (opt-in via dataset_config.sheet_compression_aug)
+    # =========================================================================
+    # Gap-preferential compression along a random axis; segmentation targets
+    # are warped with the same displacement field (nearest neighbour), so it
+    # is safe with or without the other spatial transforms.
+    if sheet_compression and dimension == 3:
+        sc_kwargs = {k: v for k, v in sheet_compression.items() if k != "p"}
+        for key in ("compression_strength", "intensity_sigma", "spatial_smoothing", "threshold"):
+            if key in sc_kwargs and isinstance(sc_kwargs[key], list):
+                sc_kwargs[key] = tuple(sc_kwargs[key])
+        if "compression_axes" in sc_kwargs and isinstance(sc_kwargs["compression_axes"], list):
+            sc_kwargs["compression_axes"] = tuple(sc_kwargs["compression_axes"])
+        transforms.append(RandomTransform(
+            SheetCompressionTransform(**sc_kwargs),
+            apply_probability=float(sheet_compression.get("p", 0.3)),
+        ))
 
     # =========================================================================
     # BLANK RECTANGLE (conditional)
