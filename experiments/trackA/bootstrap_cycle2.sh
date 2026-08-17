@@ -16,8 +16,19 @@ echo "RUNS=$RUNS" | tee "$OUT/status.txt"
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-if [ ! -d villa ]; then
-  git clone --depth 1 --branch cycle2 https://github.com/flummoxjr/villa.git
+# GitHub can be transiently unavailable; a failed clone silently breaks every
+# later step (editable install -> no deps -> no trainer), so retry and verify.
+for attempt in 1 2 3 4 5 6; do
+  [ -f villa/vesuvius/pyproject.toml ] && break
+  rm -rf villa
+  git clone --depth 1 --branch cycle2 https://github.com/flummoxjr/villa.git \
+    && [ -f villa/vesuvius/pyproject.toml ] && break
+  echo "clone attempt $attempt failed; retrying" | tee -a "$OUT/status.txt"
+  sleep $((attempt * 20))
+done
+if [ ! -f villa/vesuvius/pyproject.toml ]; then
+  echo "ABORT: could not clone villa" | tee -a "$OUT/status.txt"
+  wait
 fi
 uv python install 3.14
 uv venv "$WORK/venv" --python 3.14
@@ -30,6 +41,13 @@ uv pip install -e villa/vesuvius accelerate pytorch-lightning pytorch-optimizer 
   dask dask-image lxml opencv-python-headless tifffile imagecodecs \
   -e villa/segmentation/models/arch/nnunet -e villa/segmentation/models/batchgeneratorsv2 \
   2>&1 | tail -2 | tee -a "$OUT/status.txt"
+
+# fail fast and loudly if the environment did not come up
+python -c "import vesuvius, tifffile, requests, zarr" 2>&1 | tail -1 | tee -a "$OUT/status.txt"
+if ! python -c "import vesuvius, tifffile, requests, zarr" >/dev/null 2>&1; then
+  echo "ABORT: environment incomplete" | tee -a "$OUT/status.txt"
+  wait
+fi
 
 echo "DATA DOWNLOAD" | tee -a "$OUT/status.txt"
 mkdir -p data/Dataset059/imagesTr data/Dataset059/labelsTr
