@@ -1,0 +1,54 @@
+# Track A ablation cycle 1 — v2: + geometric auxiliary tasks
+# Identical to v0 plus signed-distance and surface-normal auxiliary heads.
+
+tr_setup:
+  model_name: ds059_v2_auxtasks
+
+tr_config:
+  patch_size: [128, 128, 128]
+  batch_size: 2
+  max_epoch: 50
+  max_steps_per_epoch: 150
+  max_val_steps_per_epoch: 30
+  num_dataloader_workers: 4
+  optimizer: AdamW
+  initial_lr: 0.001
+  val_every_n: 5
+  save_gifs: true
+
+dataset_config:
+  min_labeled_ratio: 0.05
+  targets:
+    surface:
+      out_channels: 1
+      activation: none
+      losses:
+        - name: "BCEWithLogitsLoss"
+          weight: 1.0
+        - name: "MemoryEfficientSoftDiceLoss"
+          weight: 1.0
+
+auxiliary_tasks:
+  distance_transform:
+    type: distance_transform
+    source_target: surface
+    loss_weight: 0.10
+    distance_type: signed
+    losses:
+      - name: "SignedDistanceLoss"
+        weight: 1.0
+        kwargs:
+          rho: 6
+          beta: 1
+          eikonal: true
+  surface_normals:
+    type: surface_normals
+    source_target: surface
+    loss_weight: 0.10
+    losses:
+      - name: "CosineSimilarityLoss"
+        weight: 1.0
+        kwargs: { dim: 1 }
+      - name: "NormalSmoothnessLoss"
+        weight: 0.5
+        kwargs: { sigma: 2.0, q: 2.0 }

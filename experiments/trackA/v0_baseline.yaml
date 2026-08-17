@@ -1,0 +1,29 @@
+# Track A ablation cycle 1 — v0: baseline
+# BCE + Dice on Dataset059 surface labels, default augmentation pipeline.
+
+tr_setup:
+  model_name: ds059_v0_baseline
+
+tr_config:
+  patch_size: [128, 128, 128]
+  batch_size: 2
+  max_epoch: 50
+  max_steps_per_epoch: 150
+  max_val_steps_per_epoch: 30
+  num_dataloader_workers: 4
+  optimizer: AdamW
+  initial_lr: 0.001
+  val_every_n: 5
+  save_gifs: true
+
+dataset_config:
+  min_labeled_ratio: 0.05
+  targets:
+    surface:
+      out_channels: 1
+      activation: none
+      losses:
+        - name: "BCEWithLogitsLoss"
+          weight: 1.0
+        - name: "MemoryEfficientSoftDiceLoss"
+          weight: 1.0
