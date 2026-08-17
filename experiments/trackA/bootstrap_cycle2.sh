@@ -10,6 +10,8 @@ OUT=$WORK/out
 mkdir -p "$OUT"
 cd "$WORK"
 echo "RUNS=$RUNS" | tee "$OUT/status.txt"
+# serve status/results from the start so progress is observable via the proxy
+(cd "$OUT" && python3 -m http.server 8000 >/dev/null 2>&1) &
 
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -94,5 +96,5 @@ python villa/experiments/trackA/c2_dump_eval.py ckpt data/ds059_zarr/val "$OUT/r
 echo "EVAL exit=$? ALL DONE $(date -Is)" | tee -a "$OUT/status.txt"
 cp -r ckpt "$OUT/ckpt" 2>/dev/null || true
 
-cd "$OUT"
-python -m http.server 8000
+# keep the pod (and its early-started server) alive for retrieval
+wait
