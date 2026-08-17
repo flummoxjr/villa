@@ -1,0 +1,29 @@
+# Cycle 2 sheetcomp arm: dice loss fixed + REPAIRED SheetCompressionTransform
+# (gaps now genuinely compress; see PR #1487).
+tr_setup:
+  model_name: c2_sheetcomp
+
+tr_config:
+  patch_size: [128, 128, 128]
+  batch_size: 2
+  optimizer: AdamW
+  initial_lr: 0.001
+  save_gifs: false
+
+dataset_config:
+  min_labeled_ratio: 0.05
+  sheet_compression_aug:
+    p: 0.35
+    compression_strength: [0.1, 0.3]
+    spatial_smoothing: [3.0, 8.0]
+  targets:
+    surface:
+      out_channels: 1
+      activation: none
+      losses:
+        - name: "BCEWithLogitsLoss"
+          weight: 1.0
+        - name: "MemoryEfficientSoftDiceLoss"
+          weight: 1.0
+          kwargs:
+            apply_nonlin: sigmoid

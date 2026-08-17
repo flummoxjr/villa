@@ -1144,9 +1144,20 @@ def _create_loss(name, loss_config, weight, ignore_index, pos_weight, mgr=None):
         )
     
     elif name == 'MemoryEfficientSoftDiceLoss':
-        # Standalone memory efficient dice loss
+        # Standalone memory efficient dice loss.
+        # apply_nonlin accepts a callable or a YAML-friendly string
+        # ('sigmoid'/'softmax'); raw logits without a nonlinearity make the
+        # dice denominator cross zero early in training (values ~1e13).
+        apply_nonlin = loss_config.get('apply_nonlin', None)
+        if isinstance(apply_nonlin, str):
+            nonlin_map = {
+                'sigmoid': torch.sigmoid,
+                'softmax': lambda x: torch.softmax(x, dim=1),
+                'none': None,
+            }
+            apply_nonlin = nonlin_map[apply_nonlin.lower()]
         base_loss = MemoryEfficientSoftDiceLoss(
-            apply_nonlin=loss_config.get('apply_nonlin', None),
+            apply_nonlin=apply_nonlin,
             batch_dice=loss_config.get('batch_dice', False),
             do_bg=loss_config.get('do_bg', True),
             smooth=loss_config.get('smooth', 1.),
