@@ -22,7 +22,7 @@ fi
 uv python install 3.14
 uv venv "$WORK/venv" --python 3.14
 source "$WORK/venv/bin/activate"
-uv pip install torch --index-url https://download.pytorch.org/whl/cu128
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 uv pip install -e villa/vesuvius accelerate pytorch-lightning pytorch-optimizer monai \
   huggingface-hub timm dynamic-network-architectures numba batchgenerators einops \
   fft-conv-pytorch fvcore scikit-image scipy connected-components-3d pandas \
