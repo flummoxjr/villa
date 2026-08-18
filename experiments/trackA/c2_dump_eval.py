@@ -1,9 +1,10 @@
 """Cycle 2 on-pod eval: score each named final checkpoint on the val split.
 
 Usage: python c2_dump_eval.py <ckpt_dir> <val_dir> <out_json>
-Per checkpoint x 171 val cases (160^3 center crop): voxel AUC (seeded 2M
-subsample), dice@0.5, best dice over thresholds 0.30-0.70, chance-floor
-excess (chance dice = 2pf/(p+f) at the model's own calling rate).
+Per checkpoint x 171 val cases (160^3 center crop): voxel AUC (seeded 200k
+subsample per case), dice@0.5, best dice over thresholds 0.30-0.70 (note: all
+models so far pick 0.30, the grid edge, so best_mean_dice is a LOWER BOUND),
+chance-floor excess (chance dice = 2pf/(p+f) at the model's own calling rate).
 """
 import json
 import sys
@@ -69,8 +70,13 @@ def main():
     finals = find_finals(ckpt_dir)
     print(f"{len(finals)} final checkpoints")
     cases = sorted((val_dir / "images").glob("*.zarr"))
+    # s5 contributes only 2 val cases — too few to support anything, and cycle 1
+    # recommended dropping it. Keep them out of the scored set.
+    cases = [c for c in cases if not c.stem.startswith("s5_")]
     results = {}
-    thresholds = np.arange(0.30, 0.71, 0.05)
+    # wide sweep: cycle 2 used 0.30-0.70 and every model picked the 0.30 edge,
+    # so its "best dice" was a lower bound, not an optimum.
+    thresholds = np.arange(0.05, 0.91, 0.05)
     for ck in finals:
         name = ck.stem.replace("_final", "")
         model = load_model(ck)

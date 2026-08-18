@@ -40,6 +40,7 @@ class SheetCompressionTransform(BasicTransform):
         use_threshold: bool = False,
         threshold: RandomScalar = 0.3,
         compression_axes: Tuple[int, ...] = (0, 1, 2),
+        warp_mode: str = "compress",
     ):
         super().__init__()
         self.compression_strength = compression_strength
@@ -48,6 +49,12 @@ class SheetCompressionTransform(BasicTransform):
         self.use_threshold = use_threshold
         self.threshold = threshold
         self.compression_axes = compression_axes
+        # warp_mode 'compress' (default) is the real transform. 'random' is a
+        # placebo: a smooth mean-zero displacement field of matched magnitude,
+        # which warps as much but does not compress sheet spacing.
+        if warp_mode not in ("compress", "random"):
+            raise ValueError(f"warp_mode must be 'compress' or 'random', got {warp_mode}")
+        self.warp_mode = warp_mode
 
     def get_parameters(self, **data_dict) -> dict:
         image = data_dict.get('image')
@@ -94,6 +101,20 @@ class SheetCompressionTransform(BasicTransform):
         # Step 4: Cumulative sum along compression axis to get displacement
         # Add 1 to axis because gap_weight is (D, H, W), not (C, D, H, W)
         cumulative_gap = torch.cumsum(gap_weight, dim=chosen_axis)
+
+        if self.warp_mode == "random":
+            # Placebo control: a smooth, mean-zero displacement field of the
+            # same magnitude. Warps the patch just as much but produces no net
+            # compression, so it separates "compressing sheet spacing" from
+            # "any extra smooth spatial warp of this size".
+            target = float(cumulative_gap.abs().max())
+            noise = torch.randn(1, 1, *[max(2, s // 16) for s in spatial_shape],
+                                device=cumulative_gap.device)
+            field = F.interpolate(noise, size=tuple(spatial_shape),
+                                  mode="trilinear", align_corners=True)[0, 0]
+            field = field - field.mean()
+            scale = target / max(float(field.abs().max()), 1e-6)
+            cumulative_gap = field * scale
 
         # Scale by compression strength
         displacement = cumulative_gap * compression_strength
