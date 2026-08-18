@@ -25,7 +25,11 @@ class ConfigManager:
     def load_config(self, config_path):
         config_path = Path(config_path)
         self._config_path = config_path
-        with open(config_path, "r") as f:
+        # utf-8-sig: read configs as UTF-8 regardless of platform locale, and
+        # tolerate a BOM. Without this the file is decoded with the locale
+        # codec (cp1252 on Windows), where a BOM silently corrupts the first
+        # key and any non-cp1252 byte raises UnicodeDecodeError.
+        with open(config_path, "r", encoding="utf-8-sig") as f:
             config = yaml.safe_load(f)
 
         self.tr_info = config.get("tr_setup", {})
